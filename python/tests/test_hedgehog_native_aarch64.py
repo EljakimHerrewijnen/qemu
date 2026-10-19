@@ -1607,3 +1607,73 @@ emu.close()
         assert result.returncode == 0, (
             f'{instruction}: {result.stdout}{result.stderr}'
         )
+
+
+@pytest.mark.parametrize('budget', [0, 8])
+@pytest.mark.parametrize('pair', [False, True])
+@pytest.mark.parametrize('stop_at_marker', [False, True])
+@pytest.mark.parametrize('stop_at_write', [False, True])
+@pytest.mark.parametrize('alias', [False, True])
+def test_aarch64_marker_on_watched_store_retires_once(
+    budget: int, pair: bool, stop_at_marker: bool, stop_at_write: bool, alias: bool,
+) -> None:
+    _run_native_script(
+        f'budget={budget}\npair={pair}\nstop_at_marker={stop_at_marker}\n'
+        f'stop_at_write={stop_at_write}\nalias={alias}\n' + r'''
+import ctypes
+import struct
+from qemu.hedgehog import Hedgehog, HEDGEHOG_ARCH_ARM64, HEDGEHOG_MODE_ARM
+from qemu.hedgehog.constants import QEMU_HEDGEHOG_RUN_STOP_REQUESTED
+
+emu = Hedgehog(HEDGEHOG_ARCH_ARM64, HEDGEHOG_MODE_ARM, cpu_type='cortex-a55')
+emu.mem_map(0, 0x1000)
+address = 0x1000
+if alias:
+    backing = ctypes.create_string_buffer(0x1000)
+    pointer = ctypes.addressof(backing)
+    emu.mem_map_ptr(0x1000, 0x1000, 7, pointer)
+    emu.mem_map_ptr(0x3000, 0x1000, 7, pointer)
+    address = 0x3000
+else:
+    emu.mem_map(0x1000, 0x1000)
+old = struct.pack('<QQ', 0x1122334455667788, 0x99aabbccddeeff00)
+new = struct.pack('<QQ', 0x0123456789abcdef, 0xfedcba9876543210)
+emu.mem_write(0x1000, old)
+emu.reg_write(0, address)
+emu.reg_write(2, int.from_bytes(new[:8], 'little'))
+emu.reg_write(3, int.from_bytes(new[8:], 'little'))
+# LDXP/STXP or LDR/STR; add x7,x7,#1; nop. Mark the watched store itself.
+load, store = (0xc87f1404, 0xc8260c02) if pair else (0xf9400004, 0xf9000002)
+emu.mem_write(0, struct.pack('<4I', load, store, 0x910004e7, 0xd503201f))
+markers, writes = [], []
+def marker(pc):
+    if pc == 12:
+        return True
+    markers.append((pc, bytes(emu.mem_read(0x1000, 16))))
+    return stop_at_marker and len(markers) == 1
+
+def written(pc):
+    writes.append((pc, emu.qemu_last_write_watchpoint_address(),
+                   bytes(emu.mem_read(0x1000, 16)), emu.reg_read(6, size=8)))
+    return stop_at_write
+
+emu.qemu_connect_instruction_markers((4, 12), marker)
+emu.qemu_connect_write_watchpoint(address, 16 if pair else 8, written)
+for _ in range(3):
+    assert emu.qemu_run(budget)[0] == QEMU_HEDGEHOG_RUN_STOP_REQUESTED
+    pc = emu.qemu_get_pc()
+    if pc == 12:
+        break
+    assert pc in (4, 8)
+    emu.qemu_reset_stop()
+else:
+    raise AssertionError('store did not retire after marker/watchpoint resume')
+expected = new if pair else new[:8] + old[8:]
+assert markers == [(4, old)] * (2 if stop_at_marker else 1)
+assert writes == [(8, address, expected, 0)]
+assert emu.qemu_get_pc() == 12
+assert emu.reg_read(7, size=8) == 1
+assert emu.mem_read(0x1000, 16) == expected
+assert emu.mem_read(address, 16) == expected
+emu.close()
+''')

@@ -334,6 +334,17 @@ static bool check_for_breakpoints_slow(CPUState *cpu, vaddr pc,
             }
 
             if (match_bp) {
+                /*
+                 * A post-access watchpoint first retries its instruction in
+                 * a one-insn TB.  The original pre-instruction marker already
+                 * ran; repeating it here would make the embedding consume
+                 * the pending watchpoint before the access has retired.
+                 */
+                if ((bp->flags & BP_HEDGEHOG_MARKER) &&
+                    cpu->watchpoint_hit &&
+                    !(cpu->watchpoint_hit->flags & BP_STOP_BEFORE_ACCESS)) {
+                    continue;
+                }
                 if ((bp->flags & BP_HEDGEHOG_MARKER) &&
                     hedgehog_exec_hook_consume_instruction_marker_resume(
                         cpu, pc)) {
