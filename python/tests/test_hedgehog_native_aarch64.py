@@ -32,6 +32,96 @@ def _run_native_script(script: str, timeout: int = 15) -> None:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+@pytest.mark.parametrize('instruction', ['str', 'dc_zva'])
+@pytest.mark.parametrize('permission_fault', [False, True])
+@pytest.mark.parametrize('hook_policy', ['none', 'stop', 'continue'])
+def test_aarch64_el0_demand_page_retry_ignores_speculative_lookup_failures(
+    instruction: str, permission_fault: bool, hook_policy: str,
+) -> None:
+    _run_native_script(
+        f'instruction = {instruction!r}\npermission_fault = {permission_fault!r}\n'
+        f'hook_policy = {hook_policy!r}\n' + r'''
+import struct
+from qemu.hedgehog import Hedgehog, constants
+
+def sysreg(op0, op1, crn, crm, op2, rt, read=False):
+    return (0xd5000000 | (int(read) << 21) | (op0 << 19) |
+            (op1 << 16) | (crn << 12) | (crm << 8) | (op2 << 5) | rt)
+
+emu = Hedgehog(constants.HEDGEHOG_ARCH_ARM64, 0, cpu_type='max')
+emu.qemu_set_aarch64_reset_state(current_el=1, secure=False)
+emu.mem_map(0, 0x60000)
+emu.mem_map(0x200000, 0x1000)
+emu.mem_write(0x200000, b'\xa5' * 0x1000)
+
+# 48-bit stage1 with 4KiB tables. Keep privileged executable code in a
+# different VA block from its EL0-writable alias. The target block either
+# lacks a translation or is initially read-only at EL0.
+emu.mem_write(0x50000, struct.pack('<Q', 0x51003))
+emu.mem_write(0x51000, struct.pack('<Q', 0x52003))
+emu.mem_write(0x52000, struct.pack('<3Q', 0x701, 0x741,
+                                   0x2007c1 if permission_fault else 0))
+for reg, value in [(0, 0x400013), (10, 0x30000), (11, 0x50000),
+                   (12, 16 | (1 << 23) | (2 << 32)), (13, 0xc54839),
+                   (14, 0x211000), (15, 0), (16, 0xff),
+                   (17, 0x200741), (18, 0x52010), (20, 0)]:
+    emu.reg_write(reg, value)
+words = [sysreg(3, 0, 10, 2, 0, 16), sysreg(3, 0, 2, 0, 0, 11),
+         sysreg(3, 0, 2, 0, 2, 12), sysreg(3, 0, 12, 0, 0, 10),
+         0xd5033fdf, sysreg(3, 0, 1, 0, 0, 13), 0xd5033fdf,
+         sysreg(3, 0, 4, 0, 1, 14), sysreg(3, 0, 4, 0, 0, 15),
+         0xd69f03e0]
+emu.mem_write(0x10000, struct.pack('<10I', *words))
+emu.mem_write(0x11000, struct.pack('<4I',
+    sysreg(3, 3, 0, 0, 7, 5, read=True),  # MRS DCZID_EL0
+    0xd50b7420 if instruction == 'dc_zva' else 0xf900001f,
+    0x91000694, 0x14000000))  # ADD X20,X20,#1; B .
+
+# A real EL1 synchronous exception handler installs a writable PTE,
+# invalidates the translation and ERETs to retry the original instruction.
+emu.mem_write(0x30400, struct.pack('<6I', 0xf9000251, 0xd5033a9f,
+                                 0xd508871f, 0xd5033b9f,
+                                 0xd5033fdf, 0xd69f03e0))
+faults, invalid = [], []
+def marker(pc):
+    if pc == 0x30400:
+        faults.append(emu.qemu_arm_diagnostics())
+    return pc == 0x21100c
+emu.qemu_connect_instruction_markers([0x30400, 0x21100c], marker)
+emu.qemu_set_invalid_memory_diagnostic_capture()
+if hook_policy != 'none':
+    def invalid_hook(_emu, access, addr, size, _value, _data):
+        invalid.append((access, addr, size))
+        return hook_policy == 'continue'
+    emu.hook_add(constants.HEDGEHOG_HOOK_MEM_INVALID, invalid_hook)
+emu.qemu_set_pc(0x10000)
+result, _ = emu.qemu_run(0)
+assert result == constants.QEMU_HEDGEHOG_RUN_STOP_REQUESTED
+assert emu.qemu_get_pc() == 0x21100c
+assert emu.reg_read(20, size=8) == 1
+assert len(faults) == 1
+assert faults[0]['current_el'] == 1
+assert faults[0]['elr_el1'] == 0x211004
+assert faults[0]['far_el1'] == 0x400013
+assert faults[0]['spsr_el1'] == 0
+assert faults[0]['esr_el1'] == (0x9200004e if permission_fault else 0x92000046)
+assert emu.qemu_arm_diagnostics()['current_el'] == 0
+assert invalid == []
+assert emu.qemu_last_invalid_memory_diagnostic() is None
+assert emu.mem_read(0x52010, 8) == struct.pack('<Q', 0x200741)
+expected = bytearray(b'\xa5' * 4096)
+if instruction == 'dc_zva':
+    dczid = emu.reg_read(5, size=8)
+    assert dczid & 16 == 0
+    block_size = 4 << (dczid & 15)
+    expected[:block_size] = bytes(block_size)
+else:
+    expected[0x13:0x1b] = bytes(8)
+assert emu.mem_read(0x200000, 4096) == expected
+emu.close()
+''')
+
+
 @pytest.mark.parametrize('budget', [0, 8])
 def test_aarch64_instruction_marker_continue_stop_and_finite_resume(budget: int) -> None:
     _run_native_script('budget = ' + str(budget) + r'''

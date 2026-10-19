@@ -1429,12 +1429,11 @@ static int probe_access_internal(CPUState *cpu, vaddr addr,
         if (!victim_tlb_hit(cpu, mmu_idx, index, access_type, page_addr)) {
             if (!tlb_fill_align(cpu, addr, access_type, mmu_idx,
                                 0, fault_size, nonfault, retaddr)) {
-                /* Non-faulting page table read failed.  */
-                HedgehogInvalidMemInfo info = hedgehog_invalid_mem_info(
-                    cpu, NULL, addr, fault_size, access_type, mmu_idx,
-                    MEMTX_DECODE_ERROR);
-
-                hedgehog_exec_hook_invalid(cpu, &info);
+                /*
+                 * A non-faulting lookup is speculative, not a failed guest
+                 * memory transaction.  Leave fault delivery and invalid-memory
+                 * hooks to the caller's subsequent architectural access.
+                 */
                 *phost = NULL;
                 *pfull = NULL;
                 return TLB_INVALID_MASK;
