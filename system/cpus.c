@@ -407,11 +407,24 @@ static void qemu_cpu_stop(CPUState *cpu, bool exit)
 
 void qemu_process_cpu_events_common(CPUState *cpu)
 {
+#ifdef CONFIG_TCG
+    /*
+     * RR callers bypass qemu_process_cpu_events()'s outer wait. Keep queued
+     * work with the standalone direct owner, before consuming any CPU event.
+     * Track work already admitted here across its BQL-free exclusive section.
+     */
+    if (!hedgehog_exec_hook_begin_cpu_work(cpu)) {
+        return;
+    }
+#endif
     qatomic_set_mb(&cpu->thread_kicked, false);
     if (cpu->stop) {
         qemu_cpu_stop(cpu, false);
     }
     process_queued_cpu_work(cpu);
+#ifdef CONFIG_TCG
+    hedgehog_exec_hook_end_cpu_work(cpu);
+#endif
 }
 
 void qemu_process_cpu_events(CPUState *cpu)
@@ -537,6 +550,12 @@ void bql_lock_impl(const char *file, int line)
 
     g_assert(!bql_locked());
     bql_lock_fn(&bql, file, line);
+}
+
+bool bql_trylock(void)
+{
+    g_assert(!bql_locked());
+    return qemu_mutex_trylock(&bql) == 0;
 }
 
 void bql_unlock(void)

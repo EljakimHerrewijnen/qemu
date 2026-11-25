@@ -5,15 +5,20 @@
  */
 
 #include "qemu/osdep.h"
+#include "exec/icount.h"
+#include "exec/cpu-interrupt.h"
 
 #include "qemu/atomic.h"
+#include "qemu/main-loop.h"
 #include "qemu/timer.h"
 #include "exec/cputlb.h"
+#include "exec/tb-flush.h"
 #include "system/cpu-timers.h"
 #include "hw/core/cpu.h"
 #include "target/arm/cpu.h"
 #include "target/arm/cpregs.h"
 #include "target/arm/internals.h"
+#include "target/arm/arm-powerctl.h"
 
 #include "hedgehog-internal.h"
 
@@ -256,6 +261,142 @@ static bool hedgehog_arm_set_aarch64_cp_reg_value(
                                      0, reset_value, value, true, errp);
 }
 
+static uint32_t hedgehog_arm_cpreg_packet_key(
+    const HedgehogAArch64CPRegState *reg)
+{
+    return ENCODE_AA64_CP_REG(reg->opc0, reg->opc1, reg->crn, reg->crm,
+                              reg->opc2);
+}
+
+static int hedgehog_arm_cpreg_compare(const void *left, const void *right)
+{
+    uint32_t a = hedgehog_arm_cpreg_packet_key(left);
+    uint32_t b = hedgehog_arm_cpreg_packet_key(right);
+
+    return (a > b) - (a < b);
+}
+
+static bool hedgehog_arm_cpreg_state_cpu(CPUState *cpu, Error **errp)
+{
+    if (!object_dynamic_cast(OBJECT(cpu), TYPE_ARM_CPU) ||
+        !arm_feature(&ARM_CPU(cpu)->env, ARM_FEATURE_AARCH64)) {
+        error_setg(errp, "stored CPREG state requires an AArch64-capable CPU");
+        return false;
+    }
+    return true;
+}
+
+static bool hedgehog_arm_aarch64_cp_reg_state(
+    CPUState *cpu, HedgehogAArch64CPRegState *registers,
+    size_t capacity, size_t *count, Error **errp)
+{
+    GHashTable *bank;
+    GHashTableIter iter;
+    gpointer value;
+    size_t index = 0;
+
+    if (!count || !hedgehog_arm_cpreg_state_cpu(cpu, errp)) {
+        return false;
+    }
+    bank = hedgehog_arm_cpreg_bank(ARM_CPU(cpu), false);
+    *count = bank ? g_hash_table_size(bank) : 0;
+    if (!registers && !capacity) {
+        return true;
+    }
+    if (capacity < *count || (!registers && *count)) {
+        error_setg(errp, "stored CPREG output buffer is too small");
+        return false;
+    }
+    if (!bank) {
+        return true;
+    }
+    g_hash_table_iter_init(&iter, bank);
+    while (g_hash_table_iter_next(&iter, NULL, &value)) {
+        HedgehogArmCPRegState *state = value;
+        const ARMCPRegInfo *ri = get_arm_cp_reginfo(
+            ARM_CPU(cpu)->cp_regs, state->key);
+
+        g_assert(ri && ri->readfn == hedgehog_arm_cpreg_read);
+        registers[index++] = (HedgehogAArch64CPRegState) {
+            .opc0 = ri->opc0, .opc1 = ri->opc1, .crn = ri->crn,
+            .crm = ri->crm, .opc2 = ri->opc2,
+            .reset_value = state->reset_value, .value = state->value,
+        };
+    }
+    qsort(registers, *count, sizeof(*registers), hedgehog_arm_cpreg_compare);
+    return true;
+}
+
+static bool hedgehog_arm_validate_aarch64_cp_reg_state(
+    CPUState *cpu, const HedgehogAArch64CPRegState *registers,
+    size_t count, Error **errp)
+{
+    GHashTable *bank;
+    uint32_t previous = 0;
+
+    if (!hedgehog_arm_cpreg_state_cpu(cpu, errp)) {
+        return false;
+    }
+    bank = hedgehog_arm_cpreg_bank(ARM_CPU(cpu), false);
+    if (count != (bank ? g_hash_table_size(bank) : 0) ||
+        (count && !registers)) {
+        error_setg(errp, "stored CPREG state does not match registered count");
+        return false;
+    }
+    for (size_t i = 0; i < count; i++) {
+        const HedgehogAArch64CPRegState *reg = &registers[i];
+        HedgehogArmCPRegState *state;
+        uint32_t key;
+
+        if (reg->reserved || !hedgehog_arm_validate_cpreg_tuple(
+                reg->opc0, reg->opc1, reg->crn, reg->crm, reg->opc2, errp)) {
+            if (reg->reserved) {
+                error_setg(errp, "stored CPREG reserved field must be zero");
+            }
+            return false;
+        }
+        key = hedgehog_arm_cpreg_packet_key(reg);
+        state = g_hash_table_lookup(bank, GUINT_TO_POINTER(key));
+        if ((i && key <= previous) || !state ||
+            state->reset_value != reg->reset_value) {
+            error_setg(errp, "stored CPREG state configuration mismatch");
+            return false;
+        }
+        previous = key;
+    }
+    return true;
+}
+
+static bool hedgehog_arm_restore_aarch64_cp_reg_state(
+    CPUState *cpu, const HedgehogAArch64CPRegState *registers,
+    size_t count, Error **errp)
+{
+    GHashTable *bank;
+
+    if (!hedgehog_arm_validate_aarch64_cp_reg_state(
+            cpu, registers, count, errp)) {
+        return false;
+    }
+    bank = hedgehog_arm_cpreg_bank(ARM_CPU(cpu), false);
+    for (size_t i = 0; i < count; i++) {
+        HedgehogArmCPRegState *state = g_hash_table_lookup(
+            bank,
+            GUINT_TO_POINTER(hedgehog_arm_cpreg_packet_key(&registers[i])));
+
+        /*
+         * Guest stored writes change only the live bank value. In particular,
+         * do not replay setup/reset effects on physical identity or clocks.
+         */
+        state->value = registers[i].value;
+    }
+    /*
+     * The registered readfn/writefn access this bank dynamically. Live value
+     * restore has the same semantics as a guest stored write: no hflags,
+     * translation, reset configuration, or physical property changes.
+     */
+    return true;
+}
+
 static void hedgehog_arm_release_cpu(CPUState *cpu)
 {
     if (!hedgehog_arm_cpreg_banks ||
@@ -450,12 +591,34 @@ static bool hedgehog_arm_restore_generic_timers(
     arm_cpu = ARM_CPU(cpu);
     env = &arm_cpu->env;
     /* This API is setup/restore-only; BQL is held by the backend wrapper. */
-    cpu_set_clock(state->virtual_clock_ns);
+    if (icount_enabled()) {
+        /*
+         * The process-global clock has its own validated snapshot. Restore
+         * it before CPU timers; this legacy helper must not change it.
+         */
+        if (state->virtual_clock_ns != icount_get()) {
+            error_setg(errp, "restore deterministic clock before ARM timers");
+            return false;
+        }
+    } else {
+        cpu_set_clock(state->virtual_clock_ns);
+    }
     for (timer_index = 0; timer_index < NUM_GTIMERS; timer_index++) {
         gt_restore_timer(env, timer_index,
                          state->generic_timer_cval[timer_index],
                          state->generic_timer_ctl[timer_index]);
     }
+    return true;
+}
+
+static bool hedgehog_arm_clear_exclusive_reservation(CPUState *cpu,
+                                                    Error **errp)
+{
+    if (!object_dynamic_cast(OBJECT(cpu), TYPE_ARM_CPU)) {
+        error_setg(errp, "exclusive reservation clear requires an ARM CPU");
+        return false;
+    }
+    arm_clear_exclusive(&ARM_CPU(cpu)->env);
     return true;
 }
 
@@ -507,6 +670,216 @@ static bool hedgehog_arm_restore_execution_state(
     return true;
 }
 
+_Static_assert(sizeof(HedgehogArmWaitState) == 80, "ARM wait-state ABI size");
+_Static_assert((CPU_INTERRUPT_HARD | CPU_INTERRUPT_EXITTB | CPU_INTERRUPT_FIQ |
+                CPU_INTERRUPT_VIRQ | CPU_INTERRUPT_VFIQ | CPU_INTERRUPT_NMI |
+                CPU_INTERRUPT_VINMI | CPU_INTERRUPT_VFNMI | CPU_INTERRUPT_VSERR)
+               == HEDGEHOG_ARM_WAIT_INTERRUPT_MASK, "ARM wait request ABI");
+_Static_assert((CPU_INTERRUPT_HARD | CPU_INTERRUPT_FIQ | CPU_INTERRUPT_VIRQ |
+                CPU_INTERRUPT_VFIQ | CPU_INTERRUPT_NMI | CPU_INTERRUPT_VINMI)
+               == HEDGEHOG_ARM_WAIT_IRQ_LINE_MASK, "ARM wait input-line ABI");
+
+static bool hedgehog_arm_validate_wait_state(
+    CPUState *cpu, const HedgehogArmWaitState *state, Error **errp)
+{
+    ARMCPU *arm_cpu;
+
+    if (!object_dynamic_cast(OBJECT(cpu), TYPE_ARM_CPU) ||
+        !is_a64(&ARM_CPU(cpu)->env)) {
+        error_setg(errp, "ARM wait state requires AArch64 CPU state");
+        return false;
+    }
+    arm_cpu = ARM_CPU(cpu);
+    if (arm_cpu->power_state != PSCI_ON && arm_cpu->power_state != PSCI_OFF) {
+        error_setg(errp, "ARM wait state has a transitional live power state");
+        return false;
+    }
+    if ((cpu->interrupt_request & ~HEDGEHOG_ARM_WAIT_INTERRUPT_MASK) ||
+        (arm_cpu->env.irq_line_state & ~HEDGEHOG_ARM_WAIT_IRQ_LINE_MASK)) {
+        error_setg(errp, "ARM wait state has unsupported live interrupt work");
+        return false;
+    }
+    if (!state || state->version != HEDGEHOG_ARM_WAIT_STATE_VERSION ||
+        state->size != sizeof(*state) || state->halted > 1 ||
+        state->event_register > 1 || state->power_state > PSCI_OFF ||
+        state->halt_reason > HALT_WFE || state->virtual_clock_ns < 0 ||
+        state->wfxt_deadline_ns < -1 ||
+        (state->interrupt_request & ~HEDGEHOG_ARM_WAIT_INTERRUPT_MASK) ||
+        (state->irq_line_state & ~HEDGEHOG_ARM_WAIT_IRQ_LINE_MASK)) {
+        error_setg(errp, "invalid or unsupported ARM wait-state packet");
+        return false;
+    }
+    if (state->power_state == PSCI_OFF) {
+        if (!state->halted || state->halt_reason != HALT_PSCI) {
+            error_setg(errp,
+                       "powered-off ARM wait state must be halted for PSCI");
+            return false;
+        }
+    } else if ((!state->halted && state->halt_reason != NOT_HALTED) ||
+               (state->halted && state->halt_reason != HALT_WFI &&
+                state->halt_reason != HALT_WFE &&
+                !(state->halt_reason == NOT_HALTED &&
+                  (state->interrupt_request & CPU_INTERRUPT_EXITTB)))) {
+        error_setg(errp, "inconsistent powered-on ARM wait state");
+        return false;
+    }
+    if (state->wfxt_deadline_ns >= 0 && !arm_cpu->wfxt_timer) {
+        error_setg(errp,
+                   "ARM wait-state deadline has no supported native timer");
+        return false;
+    }
+    return true;
+}
+
+static bool hedgehog_arm_wait_state(
+    CPUState *cpu, HedgehogArmWaitState *state, Error **errp)
+{
+    ARMCPU *arm_cpu;
+    CPUARMState *env;
+
+    if (!object_dynamic_cast(OBJECT(cpu), TYPE_ARM_CPU)) {
+        error_setg(errp, "ARM wait-state capture requires ARM CPU state");
+        return false;
+    }
+    arm_cpu = ARM_CPU(cpu);
+    env = &arm_cpu->env;
+    *state = (HedgehogArmWaitState) {
+        .version = HEDGEHOG_ARM_WAIT_STATE_VERSION,
+        .size = sizeof(*state),
+        .halted = cpu->halted,
+        .halt_reason = qatomic_read(&env->halt_reason),
+        .event_register = qatomic_read(&env->event_register),
+        .power_state = arm_cpu->power_state,
+        .interrupt_request = qatomic_read(&cpu->interrupt_request),
+        .irq_line_state = env->irq_line_state,
+        .virtual_clock_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
+        .wfxt_deadline_ns = arm_cpu->wfxt_timer &&
+                            timer_pending(arm_cpu->wfxt_timer)
+            ? timer_expire_time_ns(arm_cpu->wfxt_timer) : -1,
+        .cntkctl_el1 = env->cp15.c14_cntkctl,
+        .cnthctl_el2 = env->cp15.cnthctl_el2,
+        .cntvoff_el2 = env->cp15.cntvoff_el2,
+        .cntpoff_el2 = env->cp15.cntpoff_el2,
+    };
+    return hedgehog_arm_validate_wait_state(cpu, state, errp);
+}
+
+static bool hedgehog_arm_restore_wait_configuration(
+    CPUState *cpu, const HedgehogArmWaitState *state, Error **errp)
+{
+    CPUARMState *env;
+
+    if (!hedgehog_arm_validate_wait_state(cpu, state, errp)) {
+        return false;
+    }
+    if (icount_enabled() &&
+        qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) != state->virtual_clock_ns) {
+        error_setg(errp,
+                   "restore deterministic clock before ARM wait configuration");
+        return false;
+    }
+    env = &ARM_CPU(cpu)->env;
+    /*
+     * Configure before generic-timer restore recalculates its deadlines.
+     * Do not invoke guest register-write side effects or dispatch timers.
+     */
+    env->cp15.c14_cntkctl = state->cntkctl_el1;
+    env->cp15.cnthctl_el2 = state->cnthctl_el2;
+    env->cp15.cntvoff_el2 = state->cntvoff_el2;
+    env->cp15.cntpoff_el2 = state->cntpoff_el2;
+    return true;
+}
+
+static bool hedgehog_arm_restore_wait_state(
+    CPUState *cpu, const HedgehogArmWaitState *state, Error **errp)
+{
+    ARMCPU *arm_cpu;
+    CPUARMState *env;
+
+    if (!hedgehog_arm_validate_wait_state(cpu, state, errp)) {
+        return false;
+    }
+    arm_cpu = ARM_CPU(cpu);
+    env = &arm_cpu->env;
+    if (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) != state->virtual_clock_ns ||
+        env->cp15.c14_cntkctl != state->cntkctl_el1 ||
+        env->cp15.cnthctl_el2 != state->cnthctl_el2 ||
+        env->cp15.cntvoff_el2 != state->cntvoff_el2 ||
+        env->cp15.cntpoff_el2 != state->cntpoff_el2) {
+        error_setg(errp,
+                   "restore matching ARM clock and wait configuration first");
+        return false;
+    }
+    /*
+     * Every check precedes mutation. This reconstitutes captured latches;
+     * it does not initiate a power action, emit an event, or inject an IRQ.
+     */
+    if (arm_cpu->wfxt_timer) {
+        if (state->wfxt_deadline_ns >= 0) {
+            timer_mod_ns(arm_cpu->wfxt_timer, state->wfxt_deadline_ns);
+        } else {
+            timer_del(arm_cpu->wfxt_timer);
+        }
+    }
+    qatomic_set(&arm_cpu->power_state, state->power_state);
+    qatomic_set(&env->halt_reason, state->halt_reason);
+    qatomic_set(&env->event_register, state->event_register != 0);
+    env->irq_line_state = state->irq_line_state;
+    qatomic_set(&cpu->interrupt_request, state->interrupt_request);
+    cpu->halted = state->halted;
+    return true;
+}
+
+static bool hedgehog_arm_cpu_powered_on(CPUState *cpu)
+{
+    return qatomic_read(&ARM_CPU(cpu)->power_state) == PSCI_ON;
+}
+
+static bool hedgehog_arm_set_cpu_power(CPUState *cpu, bool powered_on,
+                                      Error **errp)
+{
+    assert(bql_locked());
+    arm_set_cpu_power_state(ARM_CPU(cpu), powered_on ? PSCI_ON : PSCI_OFF);
+    cpu->halted = !powered_on;
+    if (!powered_on) {
+        ARM_CPU(cpu)->env.exclusive_addr = -1;
+    }
+    return true;
+}
+
+static bool hedgehog_arm_cpu_identity(CPUState *cpu,
+                                      HedgehogArmCPUIdentity *state,
+                                      Error **errp)
+{
+    ARMCPU *arm_cpu;
+
+    if (!object_dynamic_cast(OBJECT(cpu), TYPE_ARM_CPU)) {
+        error_setg(errp, "ARM CPU identity requires an ARM target");
+        return false;
+    }
+    arm_cpu = ARM_CPU(cpu);
+    state->current_el = arm_current_el(&arm_cpu->env);
+    state->affinity = arm_cpu->mp_affinity;
+    state->midr = arm_cpu->midr;
+    state->vmpidr_el2 = arm_cpu->env.cp15.vmpidr_el2;
+    state->vpidr_el2 = arm_cpu->env.cp15.vpidr_el2;
+    return true;
+}
+
+static bool hedgehog_arm_restore_virtual_identity(CPUState *cpu,
+                                                  uint64_t vmpidr,
+                                                  uint64_t vpidr,
+                                                  Error **errp)
+{
+    ARMCPU *arm_cpu = ARM_CPU(cpu);
+
+    arm_cpu->env.cp15.vmpidr_el2 = vmpidr;
+    arm_cpu->env.cp15.vpidr_el2 = vpidr;
+    arm_rebuild_hflags(&arm_cpu->env);
+    tb_flush__exclusive_or_serial();
+    return true;
+}
+
 const HedgehogArchOps *hedgehog_arch_ops(void)
 {
     static const HedgehogArchOps ops = {
@@ -514,11 +887,26 @@ const HedgehogArchOps *hedgehog_arch_ops(void)
         .apply_aarch64_reset_state = hedgehog_arm_apply_aarch64_reset_state,
         .add_aarch64_cp_reg = hedgehog_arm_add_aarch64_cp_reg,
         .set_aarch64_cp_reg_value = hedgehog_arm_set_aarch64_cp_reg_value,
+        .aarch64_cp_reg_state = hedgehog_arm_aarch64_cp_reg_state,
+        .validate_aarch64_cp_reg_state =
+            hedgehog_arm_validate_aarch64_cp_reg_state,
+        .restore_aarch64_cp_reg_state =
+            hedgehog_arm_restore_aarch64_cp_reg_state,
         .release_cpu = hedgehog_arm_release_cpu,
         .arm_diagnostics = hedgehog_arm_diagnostics,
         .restore_arm_generic_timers = hedgehog_arm_restore_generic_timers,
         .restore_arm_execution_state = hedgehog_arm_restore_execution_state,
+        .clear_exclusive_reservation = hedgehog_arm_clear_exclusive_reservation,
+        .arm_wait_state = hedgehog_arm_wait_state,
+        .validate_arm_wait_state = hedgehog_arm_validate_wait_state,
+        .restore_arm_wait_configuration =
+            hedgehog_arm_restore_wait_configuration,
+        .restore_arm_wait_state = hedgehog_arm_restore_wait_state,
         .read_aarch64_gpr = hedgehog_arm_read_aarch64_gpr,
+        .cpu_powered_on = hedgehog_arm_cpu_powered_on,
+        .set_cpu_power = hedgehog_arm_set_cpu_power,
+        .arm_cpu_identity = hedgehog_arm_cpu_identity,
+        .restore_arm_virtual_identity = hedgehog_arm_restore_virtual_identity,
     };
 
     return &ops;

@@ -162,6 +162,8 @@ class Hedgehog:
         backend: Optional[BackendProtocol] = None,
         library_path: Optional[str] = None,
         coverage: Union[bool, str, Iterable[str]] = False,
+        deterministic_clock: Optional[Mapping[str, int]] = None,
+        cpu_configs: Optional[Iterable[Mapping[str, object]]] = None,
     ):
         self.arch = int(arch)
         self.mode = int(mode)
@@ -186,18 +188,22 @@ class Hedgehog:
                     merged_bindings[cpu_path] = {}
                 merged_bindings[cpu_path].update(cpu_properties)
 
-            backend = NativeBackend.create(
-                selected_cpu,
-                machine_type=machine_type,
-                library_path=library_path,
+            creation_options = dict(
+                machine_type=machine_type, library_path=library_path,
                 chardevs=chardevs,
                 property_bindings=merged_bindings if merged_bindings else None,
                 serial_backends=serial_backends,
+                deterministic_clock=deterministic_clock,
             )
+            if cpu_configs is not None:
+                creation_options['cpu_configs'] = cpu_configs
+            backend = NativeBackend.create(selected_cpu, **creation_options)
 
         self._backend = backend
 
         if injected_backend:
+            if deterministic_clock is not None or cpu_configs is not None:
+                raise HedgehogError(HEDGEHOG_ERR_ARG, 'configure deterministic clock when creating the native backend')
             for chardev_id, uri in (chardevs or {}).items():
                 if not self._backend.add_chardev(chardev_id, uri):
                     raise HedgehogError(
@@ -224,6 +230,8 @@ class Hedgehog:
         self._last_invalid_access: Optional[int] = None
         self._regions: Dict[Tuple[int, int, str], _MappedRegion] = {}
         self._closed = False
+        self._cpu_parent: Optional[Hedgehog] = None
+        self._cpu_handles: Tuple[Hedgehog, ...] = (self,)
 
         self._coverage_modes = _normalize_coverage_modes(coverage)
         self._coverage_block_pcs: Set[int] = set()
@@ -234,10 +242,43 @@ class Hedgehog:
 
         self._sync_backend_hooks()
 
+        if (isinstance(backend, NativeBackend) and backend._group_owner is None
+                and backend.cpu_count() > 1):
+            handles = [self]
+            for index in range(1, backend.cpu_count()):
+                child = type(self)(self.arch, self.mode, backend=backend.cpu(index),
+                                   coverage=coverage)
+                child._cpu_parent = self
+                child._regions = self._regions
+                handles.append(child)
+            self._cpu_handles = tuple(handles)
+            for child in handles[1:]:
+                child._cpu_handles = self._cpu_handles
+
+    @property
+    def cpus(self) -> Tuple['Hedgehog', ...]:
+        """Borrowed per-CPU views sharing one native RAM/clock owner."""
+        return self._cpu_handles
+
+    @property
+    def cpu_count(self) -> int:
+        return len(self._cpu_handles)
+
+    @property
+    def cpu_index(self) -> int:
+        return getattr(self._backend, '_cpu_index', 0)
+
     def close(self) -> None:
         """Close the backend and release resources."""
         if self._closed:
             return
+
+        if self._cpu_parent is not None:
+            self._backend.close()
+            self._closed = True
+            return
+        for child in self._cpu_handles[1:]:
+            child.close()
 
         # Caller-owned host buffers and Python MMIO callback bridges must stay
         # alive until QEMU has removed every MemoryRegion and passed an RCU
@@ -442,7 +483,10 @@ class Hedgehog:
         if isinstance(value, int):
             if value < 0:
                 raise HedgehogError(HEDGEHOG_ERR_ARG, 'integer register values must be >= 0')
-            nbytes = _integer_register_width(self.arch, reg_id, value)
+            size_query = getattr(self._backend, 'reg_size', None)
+            native_width = size_query(reg_id) if callable(size_query) else None
+            nbytes = _integer_register_width(
+                self.arch, reg_id, value, target_width=native_width)
             payload = value.to_bytes(nbytes, byteorder='little', signed=False)
         else:
             payload = bytes(value)
@@ -626,10 +670,17 @@ class Hedgehog:
         if timeout != 0:
             raise HedgehogError(HEDGEHOG_ERR_RESOURCE, 'timeout-based execution is unsupported')
 
+        power = self.qemu_cpu_power_state() if self.cpu_count > 1 else None
+        if power is not None and not power['powered_on'] and not power['power_pending']:
+            # A powered-off core does not accept a host-supplied run PC and
+            # ordinary IRQs cannot turn it into a runnable CPU.
+            return
+
         self._backend.reset_stop()
         self._pending_exception = None
         self._last_invalid_access = None
-        self._backend.set_pc(begin)
+        if power is None or not power['power_pending']:
+            self._backend.set_pc(begin)
 
         until_handle: Optional[int] = None
         if until != 0:
@@ -686,6 +737,43 @@ class Hedgehog:
         Run using the backend-native API and return raw status tuple.
         """
         return self._backend.run(max_instructions)
+
+    def qemu_current_cpu_index(self) -> Optional[int]:
+        """Actual source of this group's guest callback; None outside a run."""
+        return self._backend.current_cpu_index()
+
+    def qemu_cpu_power_state(self) -> Dict[str, int]:
+        """Observe this CPU's power, queued controls and accounted instructions."""
+        return self._backend.cpu_power_state()
+
+    def qemu_arm_cpu_identity(self) -> Dict[str, int]:
+        """Read actual native affinity, MIDR, VMPIDR and current EL without MRS."""
+        return self._backend.arm_cpu_identity()
+
+    def qemu_validate_arm_cpu_identity(self, state: Mapping[str, int]) -> None:
+        """Validate historical per-CPU identity without restoring guest state."""
+        self._backend.validate_arm_cpu_identity(state)
+
+    def qemu_restore_arm_virtual_identity(self, state: Mapping[str, int]) -> None:
+        """Restore captured native VMPIDR/VPIDR only, with the group stopped."""
+        self._backend.restore_arm_virtual_identity(state)
+
+    def qemu_request_cpu_power(self, powered_on: bool, reset: bool = True) -> None:
+        """Queue device-owned power/reset without supplying a continuation PC.
+
+        Use reset=False for power-off. The next qemu_run on this handle commits
+        the transition at a stopped boundary; it never runs inside the caller's
+        other CPU's MMIO callback.
+        """
+        self._backend.request_cpu_power(powered_on, reset)
+
+    def qemu_restore_cpu_control_state(self, state: Mapping[str, int]) -> None:
+        """Restore queues/accounting after the captured architectural wait token."""
+        self._backend.restore_cpu_control_state(state)
+
+    def qemu_validate_cpu_control_state(self, state: Mapping[str, int]) -> None:
+        """Validate a historical CPU control token without changing any state."""
+        self._backend.validate_cpu_control_state(state)
 
     def qemu_connect_instruction_markers(
         self,
@@ -770,6 +858,20 @@ class Hedgehog:
         """Clear prior stop state before arming a new asynchronous run."""
         self._backend.reset_stop()
 
+    def qemu_clear_exclusive_reservation(self) -> None:
+        """Clear a standalone ARM reservation without running the CPU.
+
+        Admit a stopped CPU or its synchronous owner I/O callback only. The
+        caller must serialize external writes, snapshots and resumes. BQL
+        contention rejects immediately unless this caller already owns BQL.
+        Pending resets and queued work remain pending; admitted scheduler work
+        rejects. Success invalidates now without certifying quiescence.
+        """
+        if not self._backend.clear_exclusive_reservation():
+            raise HedgehogError(
+                HEDGEHOG_ERR_RESOURCE, 'exclusive reservation clear rejected',
+            )
+
     def qemu_set_hard_interrupt(self, asserted: bool) -> None:
         """Drive the CPU's level-triggered hard interrupt input."""
         if not self._backend.set_hard_interrupt(bool(asserted)):
@@ -841,6 +943,22 @@ class Hedgehog:
                 'failed to connect system-call observer',
             )
 
+    def qemu_system_call_observer_state(self):
+        """Capture all original pending calls for a strictly stopped group."""
+        return self._backend.system_call_observer_state()
+
+    def qemu_validate_system_call_observer_state(self, state) -> None:
+        """Validate a historical observer packet without mutating native state."""
+        self._backend.validate_system_call_observer_state(state)
+
+    def qemu_restore_system_call_observer_state(self, state) -> None:
+        """Atomically replace stopped correlation state without event replay."""
+        self._backend.restore_system_call_observer_state(state)
+
+    def qemu_system_call_request_status(self, sequence: int):
+        """Read exact-ID liveness at a stopped or owned I/O/observer boundary."""
+        return self._backend.system_call_request_status(sequence)
+
     def qemu_connect_cpu_wait_observer(self, callback: Callable[[Any], None]) -> None:
         """Observe accepted native CPU waits before execution blocks.
 
@@ -891,6 +1009,30 @@ class Hedgehog:
     def qemu_virtual_clock_ns(self) -> int:
         """Observe native guest nanoseconds; standalone host pauses are frozen."""
         return self._backend.virtual_clock_ns()
+
+    def qemu_native_library_identity(self) -> Dict[str, object]:
+        """Return a defensive cached native name/size/hash from actual loading."""
+        return dict(self._backend.native_library_identity())
+
+    def qemu_deterministic_clock_state(self) -> Dict[str, int]:
+        """Observe QEMU instruction-accounted functional time without a stride."""
+        return self._backend.deterministic_clock_state()
+
+    def qemu_validate_deterministic_clock(self, state: Mapping[str, int]) -> None:
+        """Validate a stopped clock snapshot without mutation."""
+        self._backend.validate_deterministic_clock(state)
+
+    def qemu_restore_deterministic_clock(self, state: Mapping[str, int]) -> None:
+        """Restore the stopped process-global clock before restoring CPU timers."""
+        self._backend.restore_deterministic_clock(state)
+
+    def qemu_advance_external_clock(self, instructions: int) -> None:
+        """Account completed external functional instructions while native CPU stops."""
+        self._backend.advance_external_clock(instructions)
+
+    def qemu_advance_idle_clock(self, external_deadline_ns: int = -1) -> bool:
+        """Caller certifies all engines wait; advance to earliest actual deadline."""
+        return self._backend.advance_idle_clock(external_deadline_ns)
 
     def qemu_events_poll(self, block: bool = False) -> int:
         """QEMU-specific helper to pump host-backend event sources."""
@@ -963,6 +1105,18 @@ class Hedgehog:
                 ),
             )
 
+    def qemu_aarch64_cp_reg_state(self) -> Dict[str, object]:
+        """Read this CPU's Hedgehog-owned stored CPREG checkpoint token."""
+        return dict(self._backend.aarch64_cp_reg_state())
+
+    def qemu_validate_aarch64_cp_reg_state(self, state: Mapping[str, object]) -> None:
+        """Purely validate encoding/reset configuration and packet ranges."""
+        self._backend.validate_aarch64_cp_reg_state(state)
+
+    def qemu_restore_aarch64_cp_reg_state(self, state: Mapping[str, object]) -> None:
+        """Restore live stored values, without changing register definitions."""
+        self._backend.restore_aarch64_cp_reg_state(state)
+
     def qemu_arm_diagnostics(self) -> Dict[str, object]:
         """Read ARM CPU diagnostic state from the native QEMU backend."""
         return dict(self._backend.arm_diagnostics())
@@ -998,6 +1152,25 @@ class Hedgehog:
                 HEDGEHOG_ERR_RESOURCE,
                 'failed to restore AArch64 generic-timer state',
             )
+
+    def qemu_arm_wait_state(self) -> Dict[str, int]:
+        """Capture real stopped ARM wait/event/power and pending deadline state."""
+        return self._backend.arm_wait_state()
+
+    def qemu_validate_arm_wait_state(self, state: Mapping[str, int]) -> None:
+        """Validate a historical wait packet without changing guest state."""
+        if not self._backend.validate_arm_wait_state(state):
+            raise HedgehogError(HEDGEHOG_ERR_RESOURCE, 'ARM wait-state validation rejected')
+
+    def qemu_restore_arm_wait_configuration(self, state: Mapping[str, int]) -> None:
+        """Restore timer/event controls before restoring native generic timers."""
+        if not self._backend.restore_arm_wait_configuration(state):
+            raise HedgehogError(HEDGEHOG_ERR_RESOURCE, 'ARM wait-configuration restore rejected')
+
+    def qemu_restore_arm_wait_state(self, state: Mapping[str, int]) -> None:
+        """Restore captured wait latches last, after matching clock and controls."""
+        if not self._backend.restore_arm_wait_state(state):
+            raise HedgehogError(HEDGEHOG_ERR_RESOURCE, 'ARM wait-state restore rejected')
 
     def qemu_restore_arm_execution_state(self, state: Mapping[str, int]) -> None:
         """Restore captured AArch64 translation/system state before running."""
@@ -1299,9 +1472,11 @@ def _target_register_width(arch: int, reg_id: int) -> Optional[int]:
     return None
 
 
-def _integer_register_width(arch: int, reg_id: int, value: int) -> int:
+def _integer_register_width(arch: int, reg_id: int, value: int,
+                            target_width: Optional[int] = None) -> int:
     min_width = max(1, (value.bit_length() + 7) // 8)
-    target_width = _target_register_width(arch, reg_id)
+    if target_width is None:
+        target_width = _target_register_width(arch, reg_id)
     if target_width is None:
         return min_width
     if min_width > target_width:

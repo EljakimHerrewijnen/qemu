@@ -75,6 +75,53 @@ void hedgehog_backend_report_system_call_complete(
     HedgehogBackend *uc, vaddr return_pc, unsigned exception_el,
     unsigned return_el, const uint64_t x[8]);
 
+/* Copied observer transport state, independent of architectural CPU state. */
+#define HEDGEHOG_SYSTEM_CALL_OBSERVER_STATE_VERSION 1
+#define HEDGEHOG_SYSTEM_CALL_OBSERVER_MAX_PENDING 4096
+
+typedef struct HedgehogSystemCallObserverState {
+    uint32_t version, size, cpu_count, reserved;
+    uint64_t pending_count;
+} HedgehogSystemCallObserverState;
+
+typedef struct HedgehogSystemCallObserverCore {
+    uint32_t version, size, cpu_index, observer_enabled;
+    uint64_t observer_sequence, dropped_events, dropped_pending;
+    uint32_t pending_count, reserved;
+} HedgehogSystemCallObserverCore;
+
+typedef struct HedgehogSystemCallPendingRecord {
+    HedgehogSystemCallEvent request;
+    uint32_t routed, reserved;
+} HedgehogSystemCallPendingRecord;
+
+typedef struct HedgehogSystemCallRequestStatus {
+    uint32_t version, size, cpu_index, observer_enabled;
+    uint64_t sequence, observer_sequence, dropped_events, dropped_pending;
+    uint32_t present, reserved;
+    HedgehogSystemCallPendingRecord pending;
+} HedgehogSystemCallRequestStatus;
+
+bool hedgehog_backend_system_call_observer_state(
+    HedgehogBackend *uc, HedgehogSystemCallObserverState *state,
+    HedgehogSystemCallObserverCore *cores, size_t core_capacity,
+    HedgehogSystemCallPendingRecord *pending, size_t pending_capacity,
+    Error **errp);
+bool hedgehog_backend_validate_system_call_observer_state(
+    HedgehogBackend *uc, const HedgehogSystemCallObserverState *state,
+    const HedgehogSystemCallObserverCore *cores, size_t core_count,
+    const HedgehogSystemCallPendingRecord *pending, size_t pending_count,
+    Error **errp);
+bool hedgehog_backend_restore_system_call_observer_state(
+    HedgehogBackend *uc, const HedgehogSystemCallObserverState *state,
+    const HedgehogSystemCallObserverCore *cores, size_t core_count,
+    const HedgehogSystemCallPendingRecord *pending, size_t pending_count,
+    Error **errp);
+/* Separate read-only exact-ID inspection at stopped/owner I/O boundaries. */
+bool hedgehog_backend_system_call_request_status(
+    HedgehogBackend *uc, uint64_t sequence,
+    HedgehogSystemCallRequestStatus *state, size_t state_size, Error **errp);
+
 /* A read-only record emitted only when the target accepts an architectural
  * wait. It never supplies or modifies guest architectural state. */
 typedef enum HedgehogCPUWaitKind {
@@ -330,6 +377,74 @@ typedef struct HedgehogArmExecutionState {
     uint64_t vbar_el2;
 } HedgehogArmExecutionState;
 
+/* Stable standalone ARM wait state; not an instruction or power action. */
+#define HEDGEHOG_ARM_WAIT_STATE_VERSION 1
+#define HEDGEHOG_ARM_WAIT_INTERRUPT_MASK 0x1b5e
+#define HEDGEHOG_ARM_WAIT_IRQ_LINE_MASK 0x125a
+typedef struct HedgehogArmWaitState {
+    uint32_t version;
+    uint32_t size;
+    uint32_t halted;
+    uint32_t halt_reason; /* NOT_HALTED=0, PSCI=1, WFI=2, WFE=3 */
+    uint32_t event_register;
+    uint32_t power_state; /* Stable ON=0 or OFF=1; never ON_PENDING. */
+    uint32_t interrupt_request;
+    uint32_t irq_line_state;
+    int64_t virtual_clock_ns;
+    int64_t wfxt_deadline_ns; /* -1 if the WFxT/event-stream timer is absent. */
+    uint64_t cntkctl_el1;
+    uint64_t cnthctl_el2;
+    uint64_t cntvoff_el2;
+    uint64_t cntpoff_el2;
+} HedgehogArmWaitState;
+
+bool hedgehog_backend_arm_wait_state(
+    HedgehogBackend *uc, HedgehogArmWaitState *state, Error **errp);
+bool hedgehog_backend_validate_arm_wait_state(
+    HedgehogBackend *uc, const HedgehogArmWaitState *state, Error **errp);
+bool hedgehog_backend_restore_arm_wait_configuration(
+    HedgehogBackend *uc, const HedgehogArmWaitState *state, Error **errp);
+bool hedgehog_backend_restore_arm_wait_state(
+    HedgehogBackend *uc, const HedgehogArmWaitState *state, Error **errp);
+
+/* Process-global, fixed-shift functional time for one standalone CPU owner. */
+#define HEDGEHOG_DETERMINISTIC_CLOCK_VERSION 1
+typedef struct HedgehogDeterministicClockState {
+    uint32_t version;
+    uint32_t size;
+    uint64_t domain_id;
+    uint64_t epoch;
+    uint32_t shift;
+    uint32_t mode;
+    int64_t instruction_count;
+    int64_t external_instructions;
+    int64_t idle_ns;
+    int64_t bias_ns;
+    int64_t clock_ns;
+} HedgehogDeterministicClockState;
+
+/* Configure before any QEMU initialization; sleep=off and align=off. */
+bool hedgehog_backend_configure_deterministic_clock(
+    uint64_t domain_id, uint64_t epoch, unsigned shift, Error **errp);
+bool hedgehog_backend_deterministic_clock_state(
+    HedgehogBackend *uc, HedgehogDeterministicClockState *state,
+    Error **errp);
+bool hedgehog_backend_validate_deterministic_clock(
+    HedgehogBackend *uc, const HedgehogDeterministicClockState *state,
+    Error **errp);
+bool hedgehog_backend_restore_deterministic_clock(
+    HedgehogBackend *uc, const HedgehogDeterministicClockState *state,
+    Error **errp);
+bool hedgehog_backend_advance_external_clock(
+    HedgehogBackend *uc, uint64_t instructions, Error **errp);
+/*
+ * Caller certifies all execution engines wait. Negative means no external
+ * deadline. Return advanced=false if no native or external deadline exists.
+ */
+bool hedgehog_backend_advance_idle_clock(
+    HedgehogBackend *uc, int64_t external_deadline_ns, bool *advanced,
+    Error **errp);
+
 typedef enum HedgehogRunResult {
     HEDGEHOG_RUN_BUDGET_EXHAUSTED = 0,
     HEDGEHOG_RUN_STOP_REQUESTED,
@@ -359,6 +474,80 @@ HedgehogBackend *hedgehog_backend_new(const char *cpu_type, Error **errp);
 HedgehogBackend *hedgehog_backend_new_with_machine(const char *cpu_type,
                                                    const char *machine_type,
                                                    Error **errp);
+/*
+ * A standalone group has one memory/clock owner and borrowed per-CPU handles.
+ * Configuration is a JSON array of {cpu_type, properties}; properties are
+ * generic pre-realization QOM property strings. No platform boot policy lives
+ * here. Free only the returned root, never a borrowed CPU handle.
+ */
+HedgehogBackend *hedgehog_backend_new_cpus(const char *configuration,
+                                           Error **errp);
+unsigned hedgehog_backend_cpu_count(HedgehogBackend *uc);
+HedgehogBackend *hedgehog_backend_cpu_view(HedgehogBackend *uc, unsigned index);
+int hedgehog_backend_current_cpu_index(HedgehogBackend *uc);
+
+typedef struct HedgehogCPUPowerState {
+    uint32_t version;
+    uint32_t size;
+    uint32_t cpu_index;
+    uint32_t powered_on;
+    uint32_t power_pending;
+    uint32_t pending_powered_on;
+    uint32_t pending_reset;
+    uint32_t reset_pending;
+    uint64_t instruction_count;
+    uint32_t instruction_count_valid;
+    uint32_t halted;
+    uint32_t events_pending;
+    uint32_t runnable;
+} HedgehogCPUPowerState;
+
+typedef struct HedgehogArmCPUIdentity {
+    uint32_t version;
+    uint32_t size;
+    uint32_t cpu_index;
+    uint32_t current_el;
+    uint64_t affinity;
+    uint64_t midr;
+    uint64_t vmpidr_el2;
+    uint64_t vpidr_el2;
+} HedgehogArmCPUIdentity;
+
+/*
+ * Read-only actual target state, independent of the guest's virtual MPIDR
+ * view or any embedding metadata. This does not execute an MRS instruction.
+ */
+bool hedgehog_backend_arm_cpu_identity(HedgehogBackend *uc,
+                                       HedgehogArmCPUIdentity *state,
+                                       size_t state_size,
+                                       Error **errp);
+bool hedgehog_backend_validate_arm_cpu_identity(
+    HedgehogBackend *uc, const HedgehogArmCPUIdentity *state, Error **errp);
+/*
+ * Checkpoint restore only: physical affinity/MIDR and current EL are not
+ * changed. The compatible token supplies the two native virtual ID registers.
+ */
+bool hedgehog_backend_restore_arm_virtual_identity(
+    HedgehogBackend *uc, const HedgehogArmCPUIdentity *state, Error **errp);
+
+bool hedgehog_backend_cpu_power_state(HedgehogBackend *uc,
+                                      HedgehogCPUPowerState *state,
+                                      Error **errp);
+/*
+ * Only queue power/reset, including from a modeled callback. The transition
+ * commits at this CPU's next direct-run boundary using its configured reset
+ * path. No guest PC/register continuation is supplied by this operation.
+ */
+bool hedgehog_backend_request_cpu_power(HedgehogBackend *uc, bool powered_on,
+                                        bool reset, Error **errp);
+/*
+ * Restore only host control queues and accounting, after architectural CPU
+ * wait/power state has been restored through its existing target token.
+ */
+bool hedgehog_backend_restore_cpu_control_state(
+    HedgehogBackend *uc, const HedgehogCPUPowerState *state, Error **errp);
+bool hedgehog_backend_validate_cpu_control_state(
+    HedgehogBackend *uc, const HedgehogCPUPowerState *state, Error **errp);
 void hedgehog_backend_free(HedgehogBackend *uc);
 
 bool hedgehog_backend_map_ram(HedgehogBackend *uc, const char *name,
@@ -379,6 +568,7 @@ MemTxResult hedgehog_backend_mem_read(HedgehogBackend *uc, hwaddr addr,
 MemTxResult hedgehog_backend_mem_write(HedgehogBackend *uc, hwaddr addr,
                                       const void *buf, hwaddr len);
 
+int hedgehog_backend_reg_size(HedgehogBackend *uc, int regno, Error **errp);
 int hedgehog_backend_reg_read(HedgehogBackend *uc, int regno,
                              uint8_t *buf, size_t buf_size,
                              Error **errp);
@@ -433,6 +623,8 @@ void hedgehog_backend_reset(HedgehogBackend *uc);
  * API never assigns guest PC, register, or memory state. */
 bool hedgehog_backend_request_cpu_reset(HedgehogBackend *uc, Error **errp);
 void hedgehog_backend_reset_stop(HedgehogBackend *uc);
+bool hedgehog_backend_clear_exclusive_reservation(HedgehogBackend *uc,
+                                                 Error **errp);
 void hedgehog_backend_set_pc(HedgehogBackend *uc, vaddr addr);
 vaddr hedgehog_backend_get_pc(HedgehogBackend *uc);
 
@@ -468,6 +660,27 @@ bool hedgehog_backend_set_aarch64_cp_reg_value(HedgehogBackend *uc,
                                                uint64_t reset_value,
                                                uint64_t value,
                                                Error **errp);
+/*
+ * Live values of Hedgehog-owned stored registers only. Configuration remains
+ * immutable; entries are sorted by architectural encoding.
+ */
+#define HEDGEHOG_AARCH64_CP_REG_STATE_VERSION 1
+typedef struct HedgehogAArch64CPRegState {
+    uint32_t opc0, opc1, crn, crm, opc2;
+    uint32_t reserved;
+    uint64_t reset_value;
+    uint64_t value;
+} HedgehogAArch64CPRegState;
+
+bool hedgehog_backend_aarch64_cp_reg_state(
+    HedgehogBackend *uc, HedgehogAArch64CPRegState *registers,
+    size_t capacity, size_t *count, Error **errp);
+bool hedgehog_backend_validate_aarch64_cp_reg_state(
+    HedgehogBackend *uc, uint32_t version,
+    const HedgehogAArch64CPRegState *registers, size_t count, Error **errp);
+bool hedgehog_backend_restore_aarch64_cp_reg_state(
+    HedgehogBackend *uc, uint32_t version,
+    const HedgehogAArch64CPRegState *registers, size_t count, Error **errp);
 bool hedgehog_backend_arm_diagnostics(HedgehogBackend *uc,
                                       HedgehogArmDiagnostics *diagnostics,
                                       Error **errp);

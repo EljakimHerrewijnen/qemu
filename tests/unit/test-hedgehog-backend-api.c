@@ -5,6 +5,28 @@
 typedef int hedgehog_reg_read_sig(HedgehogBackend *uc, int regno,
                                  uint8_t *buf, size_t buf_size,
                                  Error **errp);
+typedef bool hedgehog_stored_cpreg_get_sig(
+    HedgehogBackend *, HedgehogAArch64CPRegState *, size_t, size_t *, Error **);
+typedef bool hedgehog_stored_cpreg_restore_sig(
+    HedgehogBackend *, uint32_t, const HedgehogAArch64CPRegState *, size_t,
+    Error **);
+_Static_assert(sizeof(HedgehogAArch64CPRegState) == 40,
+               "stored CPREG entry size mismatch");
+_Static_assert(offsetof(HedgehogAArch64CPRegState, reset_value) == 24,
+               "stored CPREG reset value offset mismatch");
+_Static_assert(offsetof(HedgehogAArch64CPRegState, value) == 32,
+               "stored CPREG live value offset mismatch");
+_Static_assert(__builtin_types_compatible_p(
+                   __typeof__(hedgehog_backend_aarch64_cp_reg_state),
+                   hedgehog_stored_cpreg_get_sig), "stored CPREG getter ABI");
+_Static_assert(__builtin_types_compatible_p(
+                   __typeof__(hedgehog_backend_validate_aarch64_cp_reg_state),
+                   hedgehog_stored_cpreg_restore_sig),
+               "stored CPREG validation ABI");
+_Static_assert(__builtin_types_compatible_p(
+                   __typeof__(hedgehog_backend_restore_aarch64_cp_reg_state),
+                   hedgehog_stored_cpreg_restore_sig),
+               "stored CPREG restore ABI");
 typedef int hedgehog_reg_write_sig(HedgehogBackend *uc, int regno,
                                   const uint8_t *buf, size_t buf_size,
                                   Error **errp);
@@ -27,6 +49,76 @@ typedef HedgehogBackend *hedgehog_new_with_machine_sig(const char *cpu_type,
                                                       Error **errp);
 typedef void hedgehog_stop_sig(HedgehogBackend *uc);
 typedef void hedgehog_reset_stop_sig(HedgehogBackend *uc);
+typedef bool hedgehog_clear_exclusive_reservation_sig(HedgehogBackend *uc,
+                                                      Error **errp);
+typedef HedgehogBackend *hedgehog_new_cpus_sig(const char *configuration,
+                                                Error **errp);
+typedef unsigned hedgehog_cpu_count_sig(HedgehogBackend *uc);
+typedef HedgehogBackend *hedgehog_cpu_view_sig(HedgehogBackend *uc,
+                                                unsigned index);
+typedef int hedgehog_current_cpu_index_sig(HedgehogBackend *uc);
+typedef bool hedgehog_request_cpu_power_sig(HedgehogBackend *uc,
+                                             bool powered_on, bool reset,
+                                             Error **errp);
+typedef bool hedgehog_cpu_power_state_sig(HedgehogBackend *uc,
+                                           HedgehogCPUPowerState *state,
+                                           Error **errp);
+typedef bool hedgehog_cpu_control_state_sig(HedgehogBackend *uc,
+                                             const HedgehogCPUPowerState *state,
+                                             Error **errp);
+typedef bool hedgehog_arm_cpu_identity_sig(HedgehogBackend *uc,
+                                            HedgehogArmCPUIdentity *state,
+                                            size_t state_size,
+                                            Error **errp);
+typedef bool hedgehog_arm_cpu_identity_token_sig(
+    HedgehogBackend *uc, const HedgehogArmCPUIdentity *state, Error **errp);
+
+_Static_assert(__builtin_types_compatible_p(
+    __typeof__(hedgehog_backend_new_cpus), hedgehog_new_cpus_sig),
+    "CPU group creation signature");
+_Static_assert(__builtin_types_compatible_p(
+    __typeof__(hedgehog_backend_cpu_count), hedgehog_cpu_count_sig),
+    "CPU group count signature");
+_Static_assert(__builtin_types_compatible_p(
+    __typeof__(hedgehog_backend_cpu_view), hedgehog_cpu_view_sig),
+    "CPU borrowed view signature");
+_Static_assert(__builtin_types_compatible_p(
+    __typeof__(hedgehog_backend_current_cpu_index),
+    hedgehog_current_cpu_index_sig),
+    "CPU callback source signature");
+_Static_assert(__builtin_types_compatible_p(
+    __typeof__(hedgehog_backend_request_cpu_power),
+    hedgehog_request_cpu_power_sig),
+    "CPU queued power signature");
+_Static_assert(__builtin_types_compatible_p(
+    __typeof__(hedgehog_backend_cpu_power_state), hedgehog_cpu_power_state_sig),
+    "CPU power observation signature");
+_Static_assert(__builtin_types_compatible_p(
+    __typeof__(hedgehog_backend_restore_cpu_control_state),
+    hedgehog_cpu_control_state_sig), "CPU control restore signature");
+_Static_assert(__builtin_types_compatible_p(
+    __typeof__(hedgehog_backend_validate_cpu_control_state),
+    hedgehog_cpu_control_state_sig), "CPU control preflight signature");
+_Static_assert(sizeof(HedgehogCPUPowerState) == 56, "CPU power packet size");
+_Static_assert(offsetof(HedgehogCPUPowerState, instruction_count) == 32,
+               "CPU power packet counter alignment");
+_Static_assert(__builtin_types_compatible_p(
+    __typeof__(hedgehog_backend_arm_cpu_identity),
+    hedgehog_arm_cpu_identity_sig), "ARM CPU identity observation signature");
+_Static_assert(sizeof(HedgehogArmCPUIdentity) == 48,
+               "ARM CPU identity packet size");
+_Static_assert(__builtin_types_compatible_p(
+    __typeof__(hedgehog_backend_validate_arm_cpu_identity),
+    hedgehog_arm_cpu_identity_token_sig), "ARM identity preflight signature");
+_Static_assert(__builtin_types_compatible_p(
+    __typeof__(hedgehog_backend_restore_arm_virtual_identity),
+    hedgehog_arm_cpu_identity_token_sig),
+    "ARM virtual identity restore signature");
+
+_Static_assert(__builtin_types_compatible_p(
+    __typeof__(hedgehog_backend_clear_exclusive_reservation),
+    hedgehog_clear_exclusive_reservation_sig),
+    "exclusive reservation clear signature");
 typedef bool hedgehog_set_hard_interrupt_sig(HedgehogBackend *uc,
                                              bool asserted,
                                              Error **errp);
@@ -86,10 +178,69 @@ typedef bool hedgehog_connect_cpu_reset_observer_sig(
     void *opaque, Error **errp);
 typedef bool hedgehog_request_cpu_reset_sig(HedgehogBackend *uc,
                                             Error **errp);
+typedef bool hedgehog_configure_clock_sig(uint64_t domain, uint64_t epoch,
+                                          unsigned shift, Error **errp);
+typedef bool hedgehog_clock_state_sig(HedgehogBackend *uc,
+                                      HedgehogDeterministicClockState *state,
+                                      Error **errp);
+typedef bool hedgehog_clock_restore_sig(
+    HedgehogBackend *uc, const HedgehogDeterministicClockState *state,
+    Error **errp);
+typedef bool hedgehog_clock_external_sig(HedgehogBackend *uc, uint64_t count,
+                                         Error **errp);
+typedef bool hedgehog_clock_idle_sig(HedgehogBackend *uc, int64_t deadline,
+                                     bool *advanced, Error **errp);
+typedef bool hedgehog_arm_wait_capture_sig(HedgehogBackend *uc,
+                                          HedgehogArmWaitState *state,
+                                          Error **errp);
+typedef bool hedgehog_arm_wait_restore_sig(HedgehogBackend *uc,
+                                          const HedgehogArmWaitState *state,
+                                          Error **errp);
+
+_Static_assert(sizeof(HedgehogArmWaitState) == 80, "ARM wait-state size ABI");
+_Static_assert(HEDGEHOG_ARM_WAIT_STATE_VERSION == 1, "ARM wait version ABI");
+_Static_assert(HEDGEHOG_ARM_WAIT_INTERRUPT_MASK == 0x1b5e,
+               "ARM wait request ABI");
+_Static_assert(HEDGEHOG_ARM_WAIT_IRQ_LINE_MASK == 0x125a, "ARM wait line ABI");
+_Static_assert(__builtin_types_compatible_p(
+    __typeof__(hedgehog_backend_arm_wait_state), hedgehog_arm_wait_capture_sig),
+    "ARM wait-state capture signature");
+_Static_assert(__builtin_types_compatible_p(
+    __typeof__(hedgehog_backend_validate_arm_wait_state),
+    hedgehog_arm_wait_restore_sig), "ARM wait-state validation signature");
+_Static_assert(__builtin_types_compatible_p(
+    __typeof__(hedgehog_backend_restore_arm_wait_configuration),
+    hedgehog_arm_wait_restore_sig), "ARM wait-configuration restore signature");
+_Static_assert(__builtin_types_compatible_p(
+    __typeof__(hedgehog_backend_restore_arm_wait_state),
+    hedgehog_arm_wait_restore_sig), "ARM wait-state restore signature");
+
+_Static_assert(__builtin_types_compatible_p(
+    __typeof__(hedgehog_backend_configure_deterministic_clock),
+    hedgehog_configure_clock_sig), "deterministic clock configure ABI");
+_Static_assert(__builtin_types_compatible_p(
+    __typeof__(hedgehog_backend_deterministic_clock_state),
+    hedgehog_clock_state_sig), "deterministic clock observation ABI");
+_Static_assert(__builtin_types_compatible_p(
+    __typeof__(hedgehog_backend_validate_deterministic_clock),
+    hedgehog_clock_restore_sig), "deterministic clock validation ABI");
+_Static_assert(__builtin_types_compatible_p(
+    __typeof__(hedgehog_backend_restore_deterministic_clock),
+    hedgehog_clock_restore_sig), "deterministic clock restore ABI");
+_Static_assert(__builtin_types_compatible_p(
+    __typeof__(hedgehog_backend_advance_external_clock),
+    hedgehog_clock_external_sig), "deterministic external execution ABI");
+_Static_assert(__builtin_types_compatible_p(
+    __typeof__(hedgehog_backend_advance_idle_clock),
+    hedgehog_clock_idle_sig), "deterministic idle ABI");
 
 _Static_assert(__builtin_types_compatible_p(__typeof__(hedgehog_backend_reg_read),
                                             hedgehog_reg_read_sig),
                "hedgehog_backend_reg_read signature mismatch");
+_Static_assert(__builtin_types_compatible_p(
+                   __typeof__(hedgehog_backend_reg_size),
+                   int (HedgehogBackend *, int, Error **)),
+               "hedgehog_backend_reg_size signature mismatch");
 _Static_assert(__builtin_types_compatible_p(__typeof__(hedgehog_backend_reg_write),
                                             hedgehog_reg_write_sig),
                "hedgehog_backend_reg_write signature mismatch");
@@ -354,6 +505,20 @@ static void test_hedgehog_backend_api_types(void)
     g_assert_cmpint(cpu_wait.kind, ==, HEDGEHOG_CPU_WAIT_WFI);
 }
 
+static void test_hedgehog_observer_state_types(void)
+{
+    g_assert_cmpuint(sizeof(HedgehogSystemCallObserverState), ==, 24);
+    g_assert_cmpuint(sizeof(HedgehogSystemCallObserverCore), ==, 48);
+    g_assert_cmpuint(sizeof(HedgehogSystemCallPendingRecord), ==, 120);
+    g_assert_cmpuint(sizeof(HedgehogSystemCallRequestStatus), ==, 176);
+    g_assert_cmpuint(offsetof(HedgehogSystemCallObserverCore,
+                             observer_sequence), ==, 16);
+    g_assert_cmpuint(offsetof(HedgehogSystemCallRequestStatus, pending),
+                     ==, 56);
+    g_assert_cmpuint(HEDGEHOG_SYSTEM_CALL_OBSERVER_STATE_VERSION, ==, 1);
+    g_assert_cmpuint(HEDGEHOG_SYSTEM_CALL_OBSERVER_MAX_PENDING, ==, 4096);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -362,6 +527,9 @@ int main(int argc, char **argv)
                     test_hedgehog_backend_api_constants);
     g_test_add_func("/hedgehog-backend/api/types",
                     test_hedgehog_backend_api_types);
+
+    g_test_add_func("/hedgehog-backend/api/observer-state",
+                    test_hedgehog_observer_state_types);
 
     return g_test_run();
 }

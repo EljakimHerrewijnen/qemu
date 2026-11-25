@@ -16,10 +16,14 @@ from __future__ import annotations
 import ctypes
 import ctypes.util
 import glob
+import hashlib
+import json
 import os
+import sys
 import threading
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Tuple, cast
+from types import MappingProxyType
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Protocol, Tuple, cast
 from typing import runtime_checkable
 
 from .constants import HEDGEHOG_ERR_ARG, HEDGEHOG_ERR_RESOURCE
@@ -60,12 +64,127 @@ class _SystemCallEvent(ctypes.Structure):
     ]
 
 
+class _SystemCallObserverState(ctypes.Structure):
+    _fields_ = [('version', ctypes.c_uint32), ('size', ctypes.c_uint32),
+                ('cpu_count', ctypes.c_uint32), ('reserved', ctypes.c_uint32),
+                ('pending_count', ctypes.c_uint64)]
+
+
+class _SystemCallObserverCore(ctypes.Structure):
+    _fields_ = [('version', ctypes.c_uint32), ('size', ctypes.c_uint32),
+                ('cpu_index', ctypes.c_uint32), ('observer_enabled', ctypes.c_uint32),
+                ('observer_sequence', ctypes.c_uint64), ('dropped_events', ctypes.c_uint64),
+                ('dropped_pending', ctypes.c_uint64), ('pending_count', ctypes.c_uint32),
+                ('reserved', ctypes.c_uint32)]
+
+
+class _SystemCallPendingRecord(ctypes.Structure):
+    _fields_ = [('request', _SystemCallEvent), ('routed', ctypes.c_uint32),
+                ('reserved', ctypes.c_uint32)]
+
+
+class _SystemCallRequestStatus(ctypes.Structure):
+    _fields_ = [('version', ctypes.c_uint32), ('size', ctypes.c_uint32),
+                ('cpu_index', ctypes.c_uint32), ('observer_enabled', ctypes.c_uint32),
+                ('sequence', ctypes.c_uint64), ('observer_sequence', ctypes.c_uint64),
+                ('dropped_events', ctypes.c_uint64), ('dropped_pending', ctypes.c_uint64),
+                ('present', ctypes.c_uint32), ('reserved', ctypes.c_uint32),
+                ('pending', _SystemCallPendingRecord)]
+
+
 class _CPUWaitEvent(ctypes.Structure):
     _fields_ = [
         ('pc', ctypes.c_uint64),
         ('current_el', ctypes.c_uint32),
         ('kind', ctypes.c_uint32),
     ]
+
+
+class _CPUPowerState(ctypes.Structure):
+    _fields_ = [
+        ('version', ctypes.c_uint32), ('size', ctypes.c_uint32),
+        ('cpu_index', ctypes.c_uint32), ('powered_on', ctypes.c_uint32),
+        ('power_pending', ctypes.c_uint32), ('pending_powered_on', ctypes.c_uint32),
+        ('pending_reset', ctypes.c_uint32), ('reset_pending', ctypes.c_uint32),
+        ('instruction_count', ctypes.c_uint64),
+        ('instruction_count_valid', ctypes.c_uint32), ('halted', ctypes.c_uint32),
+        ('events_pending', ctypes.c_uint32), ('runnable', ctypes.c_uint32),
+    ]
+
+
+class _ArmCPUIdentity(ctypes.Structure):
+    _fields_ = [
+        ('version', ctypes.c_uint32), ('size', ctypes.c_uint32),
+        ('cpu_index', ctypes.c_uint32), ('current_el', ctypes.c_uint32),
+        ('affinity', ctypes.c_uint64), ('midr', ctypes.c_uint64),
+        ('vmpidr_el2', ctypes.c_uint64),
+        ('vpidr_el2', ctypes.c_uint64),
+    ]
+
+
+def _cpu_configuration_argument(
+    configurations: Optional[Iterable[Mapping[str, object]]], cpu_type: str,
+) -> Optional[List[Dict[str, object]]]:
+    if configurations is None:
+        return None
+    if isinstance(configurations, (str, bytes, Mapping)):
+        raise HedgehogError(HEDGEHOG_ERR_ARG, 'cpu_configs must be a sequence of configurations')
+    result: List[Dict[str, object]] = []
+    for config in configurations:
+        if len(result) >= 256 or not isinstance(config, Mapping) or set(config) - {'cpu_type', 'properties'}:
+            raise HedgehogError(HEDGEHOG_ERR_ARG, 'invalid CPU configuration array')
+        selected = config.get('cpu_type', cpu_type)
+        properties = config.get('properties', {})
+        if not isinstance(selected, str) or not selected or '\0' in selected or not isinstance(properties, Mapping):
+            raise HedgehogError(HEDGEHOG_ERR_ARG, 'invalid CPU type or property dictionary')
+        normalized: Dict[str, str] = {}
+        for key, value in properties.items():
+            if (not isinstance(key, str) or not key or '\0' in key or
+                    key in {'memory', 'secure-memory'} or type(value) not in (str, int, bool)):
+                raise HedgehogError(HEDGEHOG_ERR_ARG, 'invalid pre-realize CPU property')
+            text = ('true' if value else 'false') if type(value) is bool else str(value)
+            if '\0' in text:
+                raise HedgehogError(HEDGEHOG_ERR_ARG, 'CPU property contains a NUL')
+            normalized[key] = text
+        result.append({'cpu_type': selected, 'properties': normalized})
+    if not result:
+        raise HedgehogError(HEDGEHOG_ERR_ARG, 'CPU configuration array cannot be empty')
+    return result
+
+
+class _DeterministicClockState(ctypes.Structure):
+    _fields_ = [
+        ('version', ctypes.c_uint32),
+        ('size', ctypes.c_uint32),
+        ('domain_id', ctypes.c_uint64),
+        ('epoch', ctypes.c_uint64),
+        ('shift', ctypes.c_uint32),
+        ('mode', ctypes.c_uint32),
+        ('instruction_count', ctypes.c_int64),
+        ('external_instructions', ctypes.c_int64),
+        ('idle_ns', ctypes.c_int64),
+        ('bias_ns', ctypes.c_int64),
+        ('clock_ns', ctypes.c_int64),
+    ]
+
+
+def _clock_integer(value: object, name: str, maximum: int) -> int:
+    if type(value) is not int or not 0 <= value <= maximum:
+        raise HedgehogError(HEDGEHOG_ERR_ARG, f'{name} must be an unsigned integer <= {maximum}')
+    return value
+
+
+def _clock_state_argument(state: Mapping[str, int]) -> _DeterministicClockState:
+    fields = dict(_DeterministicClockState._fields_)
+    if not isinstance(state, Mapping) or set(state) != set(fields):
+        raise HedgehogError(HEDGEHOG_ERR_ARG, 'incomplete or unknown deterministic clock schema')
+    result = _DeterministicClockState()
+    for key, field_type in fields.items():
+        maximum = (1 << (ctypes.sizeof(field_type) * 8)) - 1
+        if field_type is ctypes.c_int64:
+            maximum = (1 << 63) - 1
+        setattr(result, key, _clock_integer(state[key], key, maximum))
+    return result
 
 
 @dataclass(frozen=True)
@@ -82,6 +201,7 @@ class SystemCallEvent:
     return_el: Optional[int]
     immediate: int
     registers: Tuple[int, int, int, int, int, int, int, int]
+    cpu_index: int = 0
 
 
 @dataclass(frozen=True)
@@ -91,6 +211,7 @@ class CPUWaitEvent:
     pc: int
     current_el: int
     kind: str
+    cpu_index: int = 0
 
 
 @dataclass(frozen=True)
@@ -286,6 +407,183 @@ class _ArmExecutionState(ctypes.Structure):
     ]
 
 
+class _ArmWaitState(ctypes.Structure):
+    _fields_ = [
+        ('version', ctypes.c_uint32),
+        ('size', ctypes.c_uint32),
+        ('halted', ctypes.c_uint32),
+        ('halt_reason', ctypes.c_uint32),
+        ('event_register', ctypes.c_uint32),
+        ('power_state', ctypes.c_uint32),
+        ('interrupt_request', ctypes.c_uint32),
+        ('irq_line_state', ctypes.c_uint32),
+        ('virtual_clock_ns', ctypes.c_int64),
+        ('wfxt_deadline_ns', ctypes.c_int64),
+        ('cntkctl_el1', ctypes.c_uint64),
+        ('cnthctl_el2', ctypes.c_uint64),
+        ('cntvoff_el2', ctypes.c_uint64),
+        ('cntpoff_el2', ctypes.c_uint64),
+    ]
+
+
+def _arm_wait_state_argument(state: Mapping[str, int]) -> _ArmWaitState:
+    fields = dict(_ArmWaitState._fields_)
+    if not isinstance(state, Mapping) or set(state) != set(fields):
+        raise HedgehogError(HEDGEHOG_ERR_ARG, 'incomplete or unknown ARM wait-state schema')
+    result = _ArmWaitState()
+    for name, field_type in fields.items():
+        minimum = -1 if name == 'wfxt_deadline_ns' else 0
+        maximum = (1 << (ctypes.sizeof(field_type) * 8)) - 1
+        if field_type is ctypes.c_int64:
+            maximum = (1 << 63) - 1
+        value = state[name]
+        if type(value) is not int or not minimum <= value <= maximum:
+            raise HedgehogError(HEDGEHOG_ERR_ARG, f'invalid ARM wait-state field: {name}')
+        setattr(result, name, value)
+    return result
+
+
+class _AArch64CPRegState(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_uint32) for name in
+                ('opc0', 'opc1', 'crn', 'crm', 'opc2', 'reserved')] + [
+        ('reset_value', ctypes.c_uint64), ('value', ctypes.c_uint64)]
+
+
+def _aarch64_cp_reg_state_argument(state: Mapping[str, object]):
+    if (not isinstance(state, Mapping) or set(state) != {'version', 'registers'} or
+            type(state['version']) is not int or state['version'] != 1 or
+            not isinstance(state['registers'], (list, tuple)) or
+            len(state['registers']) > 65536):
+        raise HedgehogError(HEDGEHOG_ERR_ARG, 'invalid stored AArch64 CPREG state schema')
+    entries = state['registers']
+    result = (_AArch64CPRegState * len(entries))()
+    fields = ('opc0', 'opc1', 'crn', 'crm', 'opc2', 'reset_value', 'value')
+    limits = (3, 7, 15, 15, 7, (1 << 64) - 1, (1 << 64) - 1)
+    previous = None
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, Mapping) or set(entry) != set(fields):
+            raise HedgehogError(HEDGEHOG_ERR_ARG, 'invalid stored AArch64 CPREG entry schema')
+        for name, maximum in zip(fields, limits):
+            value = entry[name]
+            if type(value) is not int or not 0 <= value <= maximum:
+                raise HedgehogError(HEDGEHOG_ERR_ARG, f'invalid stored CPREG field: {name}')
+            setattr(result[index], name, value)
+        encoding = tuple(entry[name] for name in fields[:5])
+        if previous is not None and encoding <= previous:
+            raise HedgehogError(HEDGEHOG_ERR_ARG, 'stored CPREG encodings must be unique and sorted')
+        previous = encoding
+    return result
+
+
+_OBSERVER_REQUEST_KEYS = {'sequence', 'phase', 'instruction', 'pc', 'return_pc',
+                          'source_el', 'target_el', 'return_el', 'immediate',
+                          'registers', 'routed'}
+_OBSERVER_CORE_KEYS = {'cpu_index', 'observer_enabled', 'observer_sequence',
+                      'dropped_events', 'dropped_pending', 'pending'}
+_OBSERVER_KINDS = {'svc': 1, 'hvc': 2, 'smc': 3}
+
+
+def _observer_fields(value, keys):
+    if not isinstance(value, Mapping) or set(value) != keys:
+        raise HedgehogError(HEDGEHOG_ERR_ARG, 'incomplete or unknown observer state schema')
+
+
+def _observer_integer(value, maximum=(1 << 64) - 1):
+    if type(value) is not int or not 0 <= value <= maximum:
+        raise HedgehogError(HEDGEHOG_ERR_ARG, 'observer state integer outside its width')
+    return value
+
+
+def _observer_request_argument(value):
+    _observer_fields(value, _OBSERVER_REQUEST_KEYS)
+    if (value['phase'] != 'request' or type(value['instruction']) is not str
+            or value['instruction'] not in _OBSERVER_KINDS
+            or type(value['routed']) is not bool or value['return_el'] is not None
+            or type(value['registers']) not in (tuple, list) or len(value['registers']) != 8):
+        raise HedgehogError(HEDGEHOG_ERR_ARG, 'invalid original observer request')
+    result = _SystemCallPendingRecord()
+    event = result.request
+    event.sequence = _observer_integer(value['sequence'])
+    event.pc = _observer_integer(value['pc'])
+    event.return_pc = _observer_integer(value['return_pc'])
+    if not event.sequence or event.return_pc != ((event.pc + 4) & ((1 << 64) - 1)):
+        raise HedgehogError(HEDGEHOG_ERR_ARG, 'invalid original observer request identity')
+    event.source_el = _observer_integer(value['source_el'], 3)
+    if value['routed']:
+        event.target_el = _observer_integer(value['target_el'], 3)
+    else:
+        if value['target_el'] is not None:
+            raise HedgehogError(HEDGEHOG_ERR_ARG, 'unrouted request has a target EL')
+        event.target_el = (1 << 32) - 1
+    event.return_el = (1 << 32) - 1
+    event.immediate = _observer_integer(value['immediate'], 65535)
+    event.kind = _OBSERVER_KINDS[value['instruction']]
+    event.phase = _SYSTEM_CALL_EVENT_REQUEST
+    for index, register in enumerate(value['registers']):
+        event.x[index] = _observer_integer(register)
+    result.routed = int(value['routed'])
+    return result
+
+
+def _observer_request_value(item, *, immutable=False):
+    event = item.request
+    if (item.reserved or item.routed not in (0, 1) or event.phase != 1
+            or event.return_el != (1 << 32) - 1):
+        raise HedgehogError(HEDGEHOG_ERR_RESOURCE, 'incompatible native observer request')
+    value = {'sequence': int(event.sequence), 'phase': 'request',
+             'instruction': {1: 'svc', 2: 'hvc', 3: 'smc'}.get(event.kind),
+             'pc': int(event.pc), 'return_pc': int(event.return_pc),
+             'source_el': int(event.source_el),
+             'target_el': None if event.target_el == (1 << 32) - 1 else int(event.target_el),
+             'return_el': None, 'immediate': int(event.immediate),
+             'registers': tuple(int(x) for x in event.x) if immutable else [int(x) for x in event.x],
+             'routed': bool(item.routed)}
+    _observer_request_argument(value)
+    return MappingProxyType(value) if immutable else value
+
+
+def _observer_state_argument(state, cpu_count):
+    _observer_fields(state, {'version', 'cpus'})
+    if (type(state['version']) is not int or state['version'] != 1
+            or type(state['cpus']) is not list or len(state['cpus']) != cpu_count):
+        raise HedgehogError(HEDGEHOG_ERR_ARG, 'incompatible observer topology/version')
+    cores = (_SystemCallObserverCore * cpu_count)()
+    records = []
+    for index, value in enumerate(state['cpus']):
+        _observer_fields(value, _OBSERVER_CORE_KEYS)
+        if (type(value['observer_enabled']) is not bool
+                or _observer_integer(value['cpu_index'], (1 << 32) - 1) != index
+                or type(value['pending']) is not list or len(value['pending']) > 4096):
+            raise HedgehogError(HEDGEHOG_ERR_ARG, 'invalid observer core identity/configuration')
+        core = cores[index]
+        core.version, core.size, core.cpu_index = 1, ctypes.sizeof(core), index
+        core.observer_enabled = int(value['observer_enabled'])
+        core.observer_sequence = _observer_integer(value['observer_sequence'], (1 << 64) - 2)
+        core.dropped_events = _observer_integer(value['dropped_events'])
+        core.dropped_pending = _observer_integer(value['dropped_pending'])
+        core.pending_count = len(value['pending'])
+        # FIFO drops require a full retained queue first. Pending and FIFO-
+        # evicted requests have not emitted a matching completion event.
+        if (core.dropped_pending > max(0, core.observer_sequence - 4096)
+                or core.pending_count > core.observer_sequence - core.dropped_pending
+                or core.dropped_events > max(0, 2 * core.observer_sequence
+                    - core.dropped_pending - core.pending_count - 4096)):
+            raise HedgehogError(HEDGEHOG_ERR_ARG, 'observer drop counters exceed bounded FIFO history')
+        if not core.observer_enabled and (core.observer_sequence or core.dropped_events
+                                         or core.dropped_pending or core.pending_count):
+            raise HedgehogError(HEDGEHOG_ERR_ARG, 'disabled observer has request state')
+        previous = int(core.dropped_pending)
+        for request in value['pending']:
+            item = _observer_request_argument(request)
+            if not previous < item.request.sequence <= core.observer_sequence:
+                raise HedgehogError(HEDGEHOG_ERR_ARG, 'unordered or unknown observer sequence')
+            previous = item.request.sequence
+            records.append(item)
+    header = _SystemCallObserverState(1, ctypes.sizeof(_SystemCallObserverState), cpu_count, 0, len(records))
+    pending = (_SystemCallPendingRecord * len(records))(*records)
+    return header, cores, pending
+
+
 @runtime_checkable
 class BackendProtocol(Protocol):
     """
@@ -404,6 +702,10 @@ class BackendProtocol(Protocol):
         """Clear stop state before starting a new run."""
         ...
 
+    def clear_exclusive_reservation(self) -> bool:
+        """Clear a standalone ARM reservation at a stopped or owner I/O boundary."""
+        ...
+
     def set_pc(self, addr: int) -> None:
         """Set guest PC."""
         ...
@@ -454,6 +756,23 @@ class BackendProtocol(Protocol):
         value: int,
     ) -> bool:
         """Override one existing AArch64 system register's live/reset value."""
+        ...
+
+    def system_call_observer_state(self) -> Dict[str, object]: ...
+    def validate_system_call_observer_state(self, state: Mapping[str, object]) -> None: ...
+    def restore_system_call_observer_state(self, state: Mapping[str, object]) -> None: ...
+    def system_call_request_status(self, sequence: int) -> Mapping[str, object]: ...
+
+    def aarch64_cp_reg_state(self) -> Dict[str, object]:
+        """Capture registered stored CPREG values for this CPU."""
+        ...
+
+    def validate_aarch64_cp_reg_state(self, state: Mapping[str, object]) -> None:
+        """Validate stored CPREG configuration without changing live values."""
+        ...
+
+    def restore_aarch64_cp_reg_state(self, state: Mapping[str, object]) -> None:
+        """Restore only registered CPREG live values while stopped."""
         ...
 
     def add_chardev(self, chardev_id: str, uri: str) -> bool:
@@ -510,6 +829,30 @@ class BackendProtocol(Protocol):
         """Observe the native virtual clock without executing instructions."""
         ...
 
+    def native_library_identity(self) -> Dict[str, object]:
+        """Return the cached actual native file identity, without install paths."""
+        ...
+
+    def deterministic_clock_state(self) -> Dict[str, int]:
+        """Observe the process-global functional clock at a safe boundary."""
+        ...
+
+    def validate_deterministic_clock(self, state: Mapping[str, int]) -> bool:
+        """Validate a stopped clock snapshot without changing guest state."""
+        ...
+
+    def restore_deterministic_clock(self, state: Mapping[str, int]) -> bool:
+        """Restore a validated stopped clock snapshot without running timers."""
+        ...
+
+    def advance_external_clock(self, instructions: int) -> bool:
+        """Account actual external functional instructions on the same clock."""
+        ...
+
+    def advance_idle_clock(self, external_deadline_ns: int = -1) -> bool:
+        """Advance to the earliest deadline after all execution engines wait."""
+        ...
+
     def poll_events(self, block: bool) -> int:
         """Pump the backend event sources and return the number of iterations."""
         ...
@@ -531,6 +874,22 @@ class BackendProtocol(Protocol):
         """Restore captured AArch64 EL1/EL2/EL3 translation state."""
         ...
 
+    def arm_wait_state(self) -> Dict[str, int]:
+        """Capture quiescent native ARM wait/event/power and timer state."""
+        ...
+
+    def validate_arm_wait_state(self, state: Mapping[str, int]) -> bool:
+        """Purely validate a compatible historical ARM wait packet."""
+        ...
+
+    def restore_arm_wait_configuration(self, state: Mapping[str, int]) -> bool:
+        """Restore four timer/event controls before restoring generic timers."""
+        ...
+
+    def restore_arm_wait_state(self, state: Mapping[str, int]) -> bool:
+        """Restore captured wait latches after clock/configuration/timers."""
+        ...
+
     def set_dirty_ram_tracking(self, enabled: bool) -> bool:
         """Configure optional native RAM write logging before execution."""
         ...
@@ -540,6 +899,22 @@ class BackendProtocol(Protocol):
     ) -> Tuple[int, ...]:
         """Collect dirty pages of stopped native guest execution."""
         ...
+
+
+@runtime_checkable
+class CPUGroupBackendProtocol(BackendProtocol, Protocol):
+    """Optional generic capability; one shared machine with per-CPU views."""
+
+    def cpu_count(self) -> int: ...
+    def cpu(self, index: int) -> 'CPUGroupBackendProtocol': ...
+    def current_cpu_index(self) -> Optional[int]: ...
+    def cpu_power_state(self) -> Dict[str, int]: ...
+    def request_cpu_power(self, powered_on: bool, reset: bool) -> bool: ...
+    def restore_cpu_control_state(self, state: Mapping[str, int]) -> bool: ...
+    def validate_cpu_control_state(self, state: Mapping[str, int]) -> bool: ...
+    def arm_cpu_identity(self) -> Dict[str, int]: ...
+    def validate_arm_cpu_identity(self, state: Mapping[str, int]) -> bool: ...
+    def restore_arm_virtual_identity(self, state: Mapping[str, int]) -> bool: ...
 
 
 class NativeBackend:
@@ -555,6 +930,11 @@ class NativeBackend:
         self._lib = lib
         self._handle = ctypes.c_void_p(backend_handle)
         self._closed = False
+        self._cpu_index = 0
+        self._group_owner: Optional[NativeBackend] = None
+        self._cpu_views: Dict[int, NativeBackend] = {0: self}
+        identity = getattr(lib, '_hedgehog_native_identity', None)
+        self._native_library_identity = dict(identity) if isinstance(identity, dict) else None
 
         self._tb_hook_bridge: Optional[object] = None
         self._insn_hook_bridge: Optional[object] = None
@@ -578,6 +958,8 @@ class NativeBackend:
         chardevs: Optional[Dict[str, str]] = None,
         property_bindings: Optional[Dict[str, Dict[str, str]]] = None,
         serial_backends: Optional[Dict[int, str]] = None,
+        deterministic_clock: Optional[Mapping[str, int]] = None,
+        cpu_configs: Optional[Iterable[Mapping[str, object]]] = None,
     ) -> 'NativeBackend':
         """
         Create and initialize a backend instance.
@@ -586,6 +968,10 @@ class NativeBackend:
 
         if not cpu_type:
             raise HedgehogError(HEDGEHOG_ERR_ARG, 'cpu_type is required')
+
+        configs = _cpu_configuration_argument(cpu_configs, cpu_type)
+        if configs is not None and machine_type not in (None, 'none'):
+            raise HedgehogError(HEDGEHOG_ERR_ARG, 'cpu_configs require standalone mode')
 
         if serial_backends and (machine_type is None or machine_type == 'none'):
             raise HedgehogError(
@@ -607,6 +993,28 @@ class NativeBackend:
 
             lib = _load_native_library(library_path)
             _configure_library_api(lib)
+            if configs is not None and not hasattr(lib, 'hedgehog_backend_new_cpus'):
+                raise HedgehogError(HEDGEHOG_ERR_RESOURCE,
+                                    'native backend does not support CPU groups')
+
+            if deterministic_clock is not None:
+                if machine_type not in (None, 'none'):
+                    raise HedgehogError(HEDGEHOG_ERR_ARG, 'deterministic clock requires standalone mode')
+                if set(deterministic_clock) != {'domain_id', 'epoch', 'shift'}:
+                    raise HedgehogError(HEDGEHOG_ERR_ARG, 'clock configuration requires domain_id, epoch and shift')
+                domain = _clock_integer(deterministic_clock['domain_id'], 'domain_id', (1 << 64) - 1)
+                epoch = _clock_integer(deterministic_clock['epoch'], 'epoch', (1 << 64) - 1)
+                shift = _clock_integer(deterministic_clock['shift'], 'shift', 10)
+                if not domain or not epoch:
+                    raise HedgehogError(HEDGEHOG_ERR_ARG, 'clock domain_id and epoch must be nonzero')
+                if not hasattr(lib, 'hedgehog_backend_configure_deterministic_clock'):
+                    raise HedgehogError(HEDGEHOG_ERR_RESOURCE, 'native backend does not support deterministic clocks')
+                ok, detail = _call_bool_with_error(
+                    lib, lib.hedgehog_backend_configure_deterministic_clock,
+                    domain, epoch, shift,
+                )
+                if not ok:
+                    raise HedgehogError(HEDGEHOG_ERR_RESOURCE, detail or 'clock configuration rejected')
 
             for chardev_id, uri in (chardevs or {}).items():
                 ok, detail = _call_bool_with_error(
@@ -664,7 +1072,11 @@ class NativeBackend:
                         ),
                     )
 
-            if machine_type and hasattr(lib, 'hedgehog_backend_initialize_for_machine'):
+            if configs is not None:
+                # Group construction supplies the SMP topology and serial
+                # accelerator policy before QEMU creates its machine/TCG state.
+                initialized, detail = True, None
+            elif machine_type and hasattr(lib, 'hedgehog_backend_initialize_for_machine'):
                 machine_arg = machine_type.encode('ascii')
                 initialized, detail = _call_bool_with_error(
                     lib,
@@ -694,7 +1106,15 @@ class NativeBackend:
                     'loaded backend library does not support machine_type selection',
                 )
 
-            if hasattr(lib, 'hedgehog_backend_new_with_machine'):
+            if configs is not None:
+                if not hasattr(lib, 'hedgehog_backend_new_cpus'):
+                    raise HedgehogError(HEDGEHOG_ERR_RESOURCE,
+                                        'native backend does not support CPU groups')
+                backend, detail = _call_pointer_with_error(
+                    lib, lib.hedgehog_backend_new_cpus,
+                    json.dumps(configs).encode('ascii'),
+                )
+            elif hasattr(lib, 'hedgehog_backend_new_with_machine'):
                 machine_arg = machine_type.encode('ascii') if machine_type else None
                 backend, detail = _call_pointer_with_error(
                     lib,
@@ -728,12 +1148,106 @@ class NativeBackend:
         if self._closed:
             return
 
+        if self._group_owner is None:
+            for index, view in tuple(self._cpu_views.items()):
+                if index:
+                    view.close()
+
         # The embedded QEMU/TCG runtime is process-global and does not currently
         # provide a safe teardown path for repeated create/close cycles. Clear
         # host-side callbacks so the Python objects can be collected, but keep
         # the native backend alive until process exit.
         self._clear_host_callbacks()
         self._closed = True
+
+    def cpu_count(self) -> int:
+        self._ensure_open()
+        query = getattr(self._lib, 'hedgehog_backend_cpu_count', None)
+        return int(query(self._handle)) if query is not None else 1
+
+    def cpu(self, index: int) -> 'NativeBackend':
+        self._ensure_open()
+        owner = self._group_owner or self
+        if type(index) is not int or not 0 <= index < self.cpu_count():
+            raise HedgehogError(HEDGEHOG_ERR_ARG, 'CPU index out of bounds')
+        if index not in owner._cpu_views:
+            native = self._lib.hedgehog_backend_cpu_view(owner._handle, index)
+            if not native:
+                raise HedgehogError(HEDGEHOG_ERR_RESOURCE, 'native CPU view unavailable')
+            child = type(self)(self._lib, int(native))
+            child._cpu_index = index
+            child._group_owner = owner
+            child._cpu_views = owner._cpu_views
+            owner._cpu_views[index] = child
+        return owner._cpu_views[index]
+
+    def current_cpu_index(self) -> Optional[int]:
+        self._ensure_open()
+        query = getattr(self._lib, 'hedgehog_backend_current_cpu_index', None)
+        if query is None:
+            return None
+        value = int(query(self._handle))
+        return value if value >= 0 else None
+
+    def cpu_power_state(self) -> Dict[str, int]:
+        state = _CPUPowerState()
+        self._state_operation('cpu_power_state', ctypes.byref(state))
+        return {key: int(getattr(state, key)) for key, _ in state._fields_}
+
+    def arm_cpu_identity(self) -> Dict[str, int]:
+        state = _ArmCPUIdentity()
+        self._state_operation('arm_cpu_identity', ctypes.byref(state), ctypes.sizeof(state))
+        if state.version != 1 or state.size != ctypes.sizeof(state):
+            raise HedgehogError(HEDGEHOG_ERR_RESOURCE, 'incompatible native ARM CPU identity packet')
+        return {key: int(getattr(state, key)) for key, _ in state._fields_}
+
+    @staticmethod
+    def _arm_cpu_identity_argument(state: Mapping[str, int]) -> _ArmCPUIdentity:
+        fields = dict(_ArmCPUIdentity._fields_)
+        if not isinstance(state, Mapping) or set(state) != set(fields):
+            raise HedgehogError(HEDGEHOG_ERR_ARG, 'incompatible ARM CPU identity packet')
+        result = _ArmCPUIdentity()
+        for key, kind in fields.items():
+            setattr(result, key, _clock_integer(state[key], key,
+                                                 (1 << (ctypes.sizeof(kind) * 8)) - 1))
+        return result
+
+    def validate_arm_cpu_identity(self, state: Mapping[str, int]) -> bool:
+        native = self._arm_cpu_identity_argument(state)
+        self._state_operation('validate_arm_cpu_identity', ctypes.byref(native))
+        return True
+
+    def restore_arm_virtual_identity(self, state: Mapping[str, int]) -> bool:
+        native = self._arm_cpu_identity_argument(state)
+        self._state_operation('restore_arm_virtual_identity', ctypes.byref(native))
+        return True
+
+    def request_cpu_power(self, powered_on: bool, reset: bool) -> bool:
+        if type(powered_on) is not bool or type(reset) is not bool:
+            raise HedgehogError(HEDGEHOG_ERR_ARG, 'power and reset must be booleans')
+        self._state_operation('request_cpu_power', powered_on, reset)
+        return True
+
+    def restore_cpu_control_state(self, state: Mapping[str, int]) -> bool:
+        native = self._cpu_control_argument(state)
+        self._state_operation('restore_cpu_control_state', ctypes.byref(native))
+        return True
+
+    def validate_cpu_control_state(self, state: Mapping[str, int]) -> bool:
+        native = self._cpu_control_argument(state)
+        self._state_operation('validate_cpu_control_state', ctypes.byref(native))
+        return True
+
+    @staticmethod
+    def _cpu_control_argument(state: Mapping[str, int]) -> _CPUPowerState:
+        fields = dict(_CPUPowerState._fields_)
+        if not isinstance(state, Mapping) or set(state) != set(fields):
+            raise HedgehogError(HEDGEHOG_ERR_ARG, 'incompatible CPU control packet')
+        native = _CPUPowerState()
+        for key, kind in fields.items():
+            setattr(native, key, _clock_integer(state[key], key,
+                                                (1 << (ctypes.sizeof(kind) * 8)) - 1))
+        return native
 
     def _clear_host_callbacks(self) -> None:
         self._lib.hedgehog_backend_set_tb_hook(self._handle, None, None)
@@ -810,6 +1324,8 @@ class NativeBackend:
         write_fn: MMIOWriteCallback,
     ) -> bool:
         self._ensure_open()
+        if self._group_owner is not None:
+            return self._group_owner.map_mmio(name, addr, size, read_fn, write_fn)
 
         def read_bridge(_opaque: int, io_addr: int, io_size: int) -> int:
             return int(read_fn(int(io_addr), int(io_size))) & 0xFFFFFFFFFFFFFFFF
@@ -877,6 +1393,15 @@ class NativeBackend:
                 None,
             )
         )
+
+    def reg_size(self, regno: int) -> Optional[int]:
+        """Return the selected CPU's actual GDB width when supported."""
+        self._ensure_open()
+        query = getattr(self._lib, 'hedgehog_backend_reg_size', None)
+        if query is None:
+            return None
+        size = int(query(self._handle, ctypes.c_int(regno), None))
+        return size if size > 0 else None
 
     def reg_read(self, regno: int, buf_size: int) -> Optional[bytes]:
         self._ensure_open()
@@ -1205,6 +1730,117 @@ class NativeBackend:
         )
         return ok
 
+    def _stored_cpreg_operation(self, operation: str, *arguments) -> None:
+        self._ensure_open()
+        function = getattr(self._lib, 'hedgehog_backend_' + operation, None)
+        if function is None:
+            raise HedgehogError(HEDGEHOG_ERR_RESOURCE, 'stored AArch64 CPREG state unavailable')
+        ok, detail = _call_bool_with_error(self._lib, function, self._handle, *arguments)
+        if not ok:
+            raise HedgehogError(HEDGEHOG_ERR_RESOURCE, detail or 'stored CPREG state rejected')
+
+    def _require_system_call_observer_api(self) -> None:
+        self._ensure_open()
+        names = ('system_call_observer_state', 'validate_system_call_observer_state',
+                 'restore_system_call_observer_state', 'system_call_request_status')
+        if any(not callable(getattr(self._lib, 'hedgehog_backend_' + name, None))
+               for name in names):
+            raise HedgehogError(HEDGEHOG_ERR_RESOURCE, 'complete native observer state API unavailable')
+
+    def system_call_observer_state(self) -> Dict[str, object]:
+        self._require_system_call_observer_api()
+        header = _SystemCallObserverState()
+        self._state_operation('system_call_observer_state', ctypes.byref(header), None, 0, None, 0)
+        count = self.cpu_count()
+        if (header.version != 1 or header.size != ctypes.sizeof(header) or header.reserved
+                or header.cpu_count != count or header.pending_count > count * 4096):
+            raise HedgehogError(HEDGEHOG_ERR_RESOURCE, 'incompatible native observer state header')
+        cores = (_SystemCallObserverCore * count)()
+        pending = (_SystemCallPendingRecord * header.pending_count)()
+        capacity = len(pending)
+        self._state_operation('system_call_observer_state', ctypes.byref(header), cores, count,
+                              pending, capacity)
+        if (header.version != 1 or header.size != ctypes.sizeof(header) or header.reserved
+                or header.cpu_count != count or header.pending_count > capacity):
+            raise HedgehogError(HEDGEHOG_ERR_RESOURCE, 'native observer state changed during capture')
+        result = {'version': 1, 'cpus': []}
+        cursor = 0
+        for index, core in enumerate(cores):
+            if (core.version != 1 or core.size != ctypes.sizeof(core) or core.reserved
+                    or core.cpu_index != index or core.observer_enabled not in (0, 1)
+                    or core.pending_count > header.pending_count - cursor):
+                raise HedgehogError(HEDGEHOG_ERR_RESOURCE, 'incompatible native observer core')
+            row = {'cpu_index': index, 'observer_enabled': bool(core.observer_enabled),
+                   'observer_sequence': int(core.observer_sequence),
+                   'dropped_events': int(core.dropped_events), 'dropped_pending': int(core.dropped_pending),
+                   'pending': [_observer_request_value(pending[cursor + j])
+                               for j in range(core.pending_count)]}
+            result['cpus'].append(row)
+            cursor += core.pending_count
+        if cursor != header.pending_count:
+            raise HedgehogError(HEDGEHOG_ERR_RESOURCE, 'native observer record framing mismatch')
+        _observer_state_argument(result, count)
+        return result
+
+    def validate_system_call_observer_state(self, state: Mapping[str, object]) -> None:
+        self._require_system_call_observer_api()
+        header, cores, pending = _observer_state_argument(state, self.cpu_count())
+        self._state_operation('validate_system_call_observer_state', ctypes.byref(header),
+                              cores, len(cores), pending, len(pending))
+
+    def restore_system_call_observer_state(self, state: Mapping[str, object]) -> None:
+        self._require_system_call_observer_api()
+        header, cores, pending = _observer_state_argument(state, self.cpu_count())
+        self._state_operation('restore_system_call_observer_state', ctypes.byref(header),
+                              cores, len(cores), pending, len(pending))
+
+    def system_call_request_status(self, sequence: int) -> Mapping[str, object]:
+        self._require_system_call_observer_api()
+        sequence = _observer_integer(sequence)
+        if not sequence:
+            raise HedgehogError(HEDGEHOG_ERR_ARG, 'a nonzero original request ID is required')
+        status = _SystemCallRequestStatus()
+        self._state_operation('system_call_request_status', sequence, ctypes.byref(status),
+                              ctypes.sizeof(status))
+        if (status.version != 1 or status.size != ctypes.sizeof(status) or status.reserved
+                or status.cpu_index != self._cpu_index or status.sequence != sequence
+                or status.observer_enabled not in (0, 1) or status.present not in (0, 1)
+                or status.observer_sequence == (1 << 64) - 1):
+            raise HedgehogError(HEDGEHOG_ERR_RESOURCE, 'incompatible native request status')
+        request = _observer_request_value(status.pending, immutable=True) if status.present else None
+        if request is not None and (not status.observer_enabled
+                or request['sequence'] != sequence or sequence > status.observer_sequence):
+            raise HedgehogError(HEDGEHOG_ERR_RESOURCE, 'incoherent native original request status')
+        return MappingProxyType({'version': 1, 'cpu_index': int(status.cpu_index),
+            'sequence': sequence, 'observer_enabled': bool(status.observer_enabled),
+            'observer_sequence': int(status.observer_sequence),
+            'dropped_events': int(status.dropped_events), 'dropped_pending': int(status.dropped_pending),
+            'present': bool(status.present), 'request': request})
+
+    def aarch64_cp_reg_state(self) -> Dict[str, object]:
+        count = ctypes.c_size_t()
+        self._stored_cpreg_operation('aarch64_cp_reg_state', None, 0, ctypes.byref(count))
+        if count.value > 65536:
+            raise HedgehogError(HEDGEHOG_ERR_RESOURCE, 'invalid native stored CPREG count')
+        registers = (_AArch64CPRegState * count.value)()
+        if count.value:
+            self._stored_cpreg_operation('aarch64_cp_reg_state', registers,
+                                         len(registers), ctypes.byref(count))
+        names = ('opc0', 'opc1', 'crn', 'crm', 'opc2', 'reset_value', 'value')
+        return {'version': 1, 'registers': [
+            {name: int(getattr(entry, name)) for name in names}
+            for entry in registers[:count.value]]}
+
+    def validate_aarch64_cp_reg_state(self, state: Mapping[str, object]) -> None:
+        registers = _aarch64_cp_reg_state_argument(state)
+        self._stored_cpreg_operation('validate_aarch64_cp_reg_state', 1,
+                                     registers, len(registers))
+
+    def restore_aarch64_cp_reg_state(self, state: Mapping[str, object]) -> None:
+        registers = _aarch64_cp_reg_state_argument(state)
+        self._stored_cpreg_operation('restore_aarch64_cp_reg_state', 1,
+                                     registers, len(registers))
+
     def add_chardev(self, chardev_id: str, uri: str) -> bool:
         self._ensure_open()
         return bool(
@@ -1321,6 +1957,7 @@ class NativeBackend:
                 return_el=return_el,
                 immediate=int(event.immediate),
                 registers=registers,
+                cpu_index=self._cpu_index,
             ))
 
         bridge = _SYSTEM_CALL_OBSERVER_BRIDGE(observer_bridge)
@@ -1349,6 +1986,7 @@ class NativeBackend:
                 pc=int(event.pc),
                 current_el=int(event.current_el),
                 kind=kind,
+                cpu_index=self._cpu_index,
             ))
 
         bridge = _CPU_WAIT_OBSERVER_BRIDGE(observer_bridge)
@@ -1404,7 +2042,82 @@ class NativeBackend:
         self._ensure_open()
         if not hasattr(self._lib, 'hedgehog_backend_virtual_clock_ns'):
             raise RuntimeError('native backend does not expose its virtual clock')
-        return int(self._lib.hedgehog_backend_virtual_clock_ns())
+        result = int(self._lib.hedgehog_backend_virtual_clock_ns())
+        if result < 0:
+            raise HedgehogError(HEDGEHOG_ERR_RESOURCE, 'virtual clock observation requires a safe boundary')
+        return result
+
+    def native_library_identity(self) -> Dict[str, object]:
+        self._ensure_open()
+        if self._native_library_identity is None:
+            raise HedgehogError(
+                HEDGEHOG_ERR_RESOURCE,
+                'loaded native library file identity is unavailable; use an explicit resolved library path',
+            )
+        return dict(self._native_library_identity)
+
+    def _state_operation(self, name: str, *args: object) -> None:
+        self._ensure_open()
+        function = getattr(self._lib, 'hedgehog_backend_' + name, None)
+        if function is None:
+            raise RuntimeError('native backend does not support the requested state operation')
+        ok, detail = _call_bool_with_error(self._lib, function, self._handle, *args)
+        if not ok:
+            raise HedgehogError(HEDGEHOG_ERR_RESOURCE, detail or 'native state operation rejected')
+
+    def clear_exclusive_reservation(self) -> bool:
+        """Reject unsupported or unsafe execution without a reset fallback."""
+        self._state_operation('clear_exclusive_reservation')
+        return True
+
+    def deterministic_clock_state(self) -> Dict[str, int]:
+        state = _DeterministicClockState()
+        self._state_operation('deterministic_clock_state', ctypes.byref(state))
+        return {key: int(getattr(state, key)) for key, _ in state._fields_}
+
+    def validate_deterministic_clock(self, state: Mapping[str, int]) -> bool:
+        native_state = _clock_state_argument(state)
+        self._state_operation('validate_deterministic_clock', ctypes.byref(native_state))
+        return True
+
+    def restore_deterministic_clock(self, state: Mapping[str, int]) -> bool:
+        native_state = _clock_state_argument(state)
+        self._state_operation('restore_deterministic_clock', ctypes.byref(native_state))
+        return True
+
+    def advance_external_clock(self, instructions: int) -> bool:
+        count = _clock_integer(instructions, 'instructions', (1 << 63) - 1)
+        self._state_operation('advance_external_clock', count)
+        return True
+
+    def advance_idle_clock(self, external_deadline_ns: int = -1) -> bool:
+        if external_deadline_ns != -1:
+            _clock_integer(external_deadline_ns, 'external_deadline_ns', (1 << 63) - 1)
+        elif type(external_deadline_ns) is not int:
+            raise HedgehogError(HEDGEHOG_ERR_ARG, 'external deadline must be an integer')
+        advanced = ctypes.c_bool()
+        self._state_operation('advance_idle_clock', external_deadline_ns, ctypes.byref(advanced))
+        return bool(advanced.value)
+
+    def arm_wait_state(self) -> Dict[str, int]:
+        state = _ArmWaitState()
+        self._state_operation('arm_wait_state', ctypes.byref(state))
+        return {name: int(getattr(state, name)) for name, _ in state._fields_}
+
+    def validate_arm_wait_state(self, state: Mapping[str, int]) -> bool:
+        native = _arm_wait_state_argument(state)
+        self._state_operation('validate_arm_wait_state', ctypes.byref(native))
+        return True
+
+    def restore_arm_wait_configuration(self, state: Mapping[str, int]) -> bool:
+        native = _arm_wait_state_argument(state)
+        self._state_operation('restore_arm_wait_configuration', ctypes.byref(native))
+        return True
+
+    def restore_arm_wait_state(self, state: Mapping[str, int]) -> bool:
+        native = _arm_wait_state_argument(state)
+        self._state_operation('restore_arm_wait_state', ctypes.byref(native))
+        return True
 
     def poll_events(self, block: bool) -> int:
         self._ensure_open()
@@ -1699,6 +2412,62 @@ def _maybe_wrap_invalid_hook(
     return _INVALID_HOOK_BRIDGE(hook_bridge)
 
 
+def _native_file_stamp(stat):
+    return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+
+
+class _NativeLinkMap(ctypes.Structure):
+    # Initial public GNU link.h members; only read loader-owned metadata.
+    _fields_ = [('address', ctypes.c_void_p), ('name', ctypes.c_void_p),
+                ('dynamic', ctypes.c_void_p)]
+
+
+def _native_loaded_file_id(lib: ctypes.CDLL):
+    """Return the actual handle's mapped device/inode, never its pathname."""
+    if not sys.platform.startswith('linux'):
+        return None
+    try:
+        dlinfo = ctypes.CDLL(None).dlinfo
+        dlinfo.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+        dlinfo.restype = ctypes.c_int
+        link_map = ctypes.POINTER(_NativeLinkMap)()
+        # RTLD_DI_LINKMAP obtains this handle's object, including on dlopen reuse.
+        if dlinfo(lib._handle, 2, ctypes.byref(link_map)) != 0 or not link_map:
+            return None
+        address = link_map.contents.dynamic
+        if not address:
+            return None
+        with open('/proc/self/maps', encoding='utf-8', errors='surrogateescape') as mappings:
+            for line in mappings:
+                fields = line.split(None, 5)
+                start, end = (int(value, 16) for value in fields[0].split('-'))
+                if start <= address < end:
+                    major, minor = (int(value, 16) for value in fields[3].split(':'))
+                    inode = int(fields[4])
+                    return (os.makedev(major, minor), inode) if inode else None
+    except (AttributeError, OSError, ValueError):
+        return None
+    return None
+
+
+def _native_identity_before_load(candidate: str):
+    # A bare soname is searched by the dynamic loader, not relative to cwd.
+    # Never mistake a same-named cwd file for the object that loader selected.
+    if not os.path.dirname(candidate):
+        return None
+    path = os.path.abspath(candidate)
+    with open(path, 'rb') as source:
+        before = os.fstat(source.fileno())
+        digest = hashlib.sha256()
+        for block in iter(lambda: source.read(1024 * 1024), b''):
+            digest.update(block)
+        if _native_file_stamp(before) != _native_file_stamp(os.fstat(source.fileno())):
+            raise HedgehogError(HEDGEHOG_ERR_RESOURCE, 'native library changed while reading its identity')
+    identity = {'name': os.path.basename(os.path.realpath(path)),
+                'size': before.st_size, 'sha256': digest.hexdigest()}
+    return identity, path, _native_file_stamp(before)
+
+
 def _load_native_library(library_path: Optional[str]) -> ctypes.CDLL:
     candidates: List[str] = []
     if library_path:
@@ -1717,9 +2486,35 @@ def _load_native_library(library_path: Optional[str]) -> ctypes.CDLL:
 
     for candidate in candidates:
         try:
-            return ctypes.CDLL(candidate)
+            captured = _native_identity_before_load(candidate)
+            lib = ctypes.CDLL(candidate)
         except OSError:
             continue
+        if captured is not None:
+            identity, path, before = captured
+            try:
+                after = _native_file_stamp(os.stat(path))
+            except OSError as error:
+                raise HedgehogError(HEDGEHOG_ERR_RESOURCE, 'native library identity disappeared while loading') from error
+            if after != before:
+                raise HedgehogError(HEDGEHOG_ERR_RESOURCE, 'native library changed while loading')
+            mapped = _native_loaded_file_id(lib)
+            if mapped is None:
+                raise HedgehogError(
+                    HEDGEHOG_ERR_RESOURCE,
+                    'loaded native library mapping identity is unavailable; '
+                    'requires Linux ELF loader and mapping metadata',
+                )
+            if mapped != before[:2]:
+                raise HedgehogError(
+                    HEDGEHOG_ERR_RESOURCE,
+                    'loaded native library mapping differs from the selected file; '
+                    'restart the process after replacing a loaded library',
+                )
+            lib._hedgehog_native_identity = identity
+        else:
+            lib._hedgehog_native_identity = None
+        return lib
 
     raise HedgehogError(
         HEDGEHOG_ERR_RESOURCE,
@@ -1837,6 +2632,34 @@ def _configure_library_api(lib: ctypes.CDLL) -> None:
         lib.hedgehog_backend_virtual_clock_ns.argtypes = []
         lib.hedgehog_backend_virtual_clock_ns.restype = ctypes.c_int64
 
+    if hasattr(lib, 'hedgehog_backend_configure_deterministic_clock'):
+        lib.hedgehog_backend_configure_deterministic_clock.argtypes = [
+            ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint, ctypes.c_void_p,
+        ]
+        lib.hedgehog_backend_configure_deterministic_clock.restype = ctypes.c_bool
+        for suffix in ('deterministic_clock_state', 'validate_deterministic_clock',
+                       'restore_deterministic_clock'):
+            function = getattr(lib, 'hedgehog_backend_' + suffix)
+            function.argtypes = [ctypes.c_void_p, ctypes.POINTER(_DeterministicClockState),
+                                 ctypes.c_void_p]
+            function.restype = ctypes.c_bool
+        lib.hedgehog_backend_advance_external_clock.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p,
+        ]
+        lib.hedgehog_backend_advance_external_clock.restype = ctypes.c_bool
+        lib.hedgehog_backend_advance_idle_clock.argtypes = [
+            ctypes.c_void_p, ctypes.c_int64, ctypes.POINTER(ctypes.c_bool), ctypes.c_void_p,
+        ]
+        lib.hedgehog_backend_advance_idle_clock.restype = ctypes.c_bool
+
+    for suffix in ('arm_wait_state', 'validate_arm_wait_state',
+                   'restore_arm_wait_configuration', 'restore_arm_wait_state'):
+        function = getattr(lib, 'hedgehog_backend_' + suffix, None)
+        if function is not None:
+            function.argtypes = [ctypes.c_void_p, ctypes.POINTER(_ArmWaitState),
+                                 ctypes.c_void_p]
+            function.restype = ctypes.c_bool
+
     if hasattr(lib, 'hedgehog_backend_set_dirty_ram_tracking'):
         lib.hedgehog_backend_set_dirty_ram_tracking.argtypes = [
             ctypes.c_void_p, ctypes.c_bool, error_ptr_t,
@@ -1862,6 +2685,42 @@ def _configure_library_api(lib: ctypes.CDLL) -> None:
             error_ptr_t,
         ]
         lib.hedgehog_backend_new_with_machine.restype = ctypes.c_void_p
+
+    if hasattr(lib, 'hedgehog_backend_new_cpus'):
+        lib.hedgehog_backend_new_cpus.argtypes = [ctypes.c_char_p, error_ptr_t]
+        lib.hedgehog_backend_new_cpus.restype = ctypes.c_void_p
+        lib.hedgehog_backend_cpu_count.argtypes = [ctypes.c_void_p]
+        lib.hedgehog_backend_cpu_count.restype = ctypes.c_uint
+        lib.hedgehog_backend_cpu_view.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        lib.hedgehog_backend_cpu_view.restype = ctypes.c_void_p
+        lib.hedgehog_backend_current_cpu_index.argtypes = [ctypes.c_void_p]
+        lib.hedgehog_backend_current_cpu_index.restype = ctypes.c_int
+        lib.hedgehog_backend_cpu_power_state.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(_CPUPowerState), error_ptr_t,
+        ]
+        lib.hedgehog_backend_cpu_power_state.restype = ctypes.c_bool
+        lib.hedgehog_backend_request_cpu_power.argtypes = [
+            ctypes.c_void_p, ctypes.c_bool, ctypes.c_bool, error_ptr_t,
+        ]
+        lib.hedgehog_backend_request_cpu_power.restype = ctypes.c_bool
+        lib.hedgehog_backend_restore_cpu_control_state.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(_CPUPowerState), error_ptr_t,
+        ]
+        lib.hedgehog_backend_restore_cpu_control_state.restype = ctypes.c_bool
+        lib.hedgehog_backend_validate_cpu_control_state.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(_CPUPowerState), error_ptr_t,
+        ]
+        lib.hedgehog_backend_validate_cpu_control_state.restype = ctypes.c_bool
+
+    if hasattr(lib, 'hedgehog_backend_arm_cpu_identity'):
+        lib.hedgehog_backend_arm_cpu_identity.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(_ArmCPUIdentity), ctypes.c_size_t, error_ptr_t,
+        ]
+        lib.hedgehog_backend_arm_cpu_identity.restype = ctypes.c_bool
+        for name in ('validate_arm_cpu_identity', 'restore_arm_virtual_identity'):
+            function = getattr(lib, 'hedgehog_backend_' + name)
+            function.argtypes = [ctypes.c_void_p, ctypes.POINTER(_ArmCPUIdentity), error_ptr_t]
+            function.restype = ctypes.c_bool
 
     lib.hedgehog_backend_free.argtypes = [ctypes.c_void_p]
     lib.hedgehog_backend_free.restype = None
@@ -1920,6 +2779,12 @@ def _configure_library_api(lib: ctypes.CDLL) -> None:
         error_ptr_t,
     ]
     lib.hedgehog_backend_mem_unmap.restype = ctypes.c_bool
+
+    if hasattr(lib, 'hedgehog_backend_reg_size'):
+        lib.hedgehog_backend_reg_size.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, error_ptr_t,
+        ]
+        lib.hedgehog_backend_reg_size.restype = ctypes.c_int
 
     lib.hedgehog_backend_reg_read.argtypes = [
         ctypes.c_void_p,
@@ -2060,6 +2925,37 @@ def _configure_library_api(lib: ctypes.CDLL) -> None:
         ]
         lib.hedgehog_backend_set_aarch64_reset_state.restype = ctypes.c_bool
 
+    observer_symbols = ('system_call_observer_state', 'validate_system_call_observer_state',
+                        'restore_system_call_observer_state', 'system_call_request_status')
+    observer_available = [hasattr(lib, 'hedgehog_backend_' + name) for name in observer_symbols]
+    if any(observer_available) and not all(observer_available):
+        raise RuntimeError('incomplete native observer state ABI')
+    if all(observer_available):
+        observer_args = [ctypes.c_void_p, ctypes.POINTER(_SystemCallObserverState),
+                         ctypes.POINTER(_SystemCallObserverCore), ctypes.c_size_t,
+                         ctypes.POINTER(_SystemCallPendingRecord), ctypes.c_size_t, error_ptr_t]
+        for name in ('system_call_observer_state', 'validate_system_call_observer_state',
+                     'restore_system_call_observer_state'):
+            function = getattr(lib, 'hedgehog_backend_' + name)
+            function.argtypes, function.restype = observer_args, ctypes.c_bool
+        lib.hedgehog_backend_system_call_request_status.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint64, ctypes.POINTER(_SystemCallRequestStatus),
+            ctypes.c_size_t, error_ptr_t]
+        lib.hedgehog_backend_system_call_request_status.restype = ctypes.c_bool
+
+    if hasattr(lib, 'hedgehog_backend_aarch64_cp_reg_state'):
+        lib.hedgehog_backend_aarch64_cp_reg_state.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(_AArch64CPRegState), ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_size_t), error_ptr_t,
+        ]
+        lib.hedgehog_backend_aarch64_cp_reg_state.restype = ctypes.c_bool
+        for name in ('validate_aarch64_cp_reg_state', 'restore_aarch64_cp_reg_state'):
+            function = getattr(lib, 'hedgehog_backend_' + name)
+            function.argtypes = [ctypes.c_void_p, ctypes.c_uint32,
+                                ctypes.POINTER(_AArch64CPRegState), ctypes.c_size_t,
+                                error_ptr_t]
+            function.restype = ctypes.c_bool
+
     if hasattr(lib, 'hedgehog_backend_add_aarch64_cp_reg'):
         lib.hedgehog_backend_add_aarch64_cp_reg.argtypes = [
             ctypes.c_void_p,
@@ -2122,6 +3018,13 @@ def _configure_library_api(lib: ctypes.CDLL) -> None:
             error_ptr_t,
         ]
         lib.hedgehog_backend_restore_arm_execution_state.restype = ctypes.c_bool
+
+    if hasattr(lib, 'hedgehog_backend_clear_exclusive_reservation'):
+        lib.hedgehog_backend_clear_exclusive_reservation.argtypes = [
+            ctypes.c_void_p,
+            error_ptr_t,
+        ]
+        lib.hedgehog_backend_clear_exclusive_reservation.restype = ctypes.c_bool
 
     if hasattr(lib, 'error_get_pretty'):
         lib.error_get_pretty.argtypes = [ctypes.c_void_p]
@@ -2221,6 +3124,7 @@ def _format_creation_error(
 
 __all__ = (
     'BackendProtocol',
+    'CPUGroupBackendProtocol',
     'ExecHookCallback',
     'InvalidInsnHookCallback',
     'InvalidHookCallback',

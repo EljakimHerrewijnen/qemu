@@ -555,6 +555,26 @@ Nonmatching filters stay in native execution and do not enter Python. With no
 markers installed, the native execution path retains its ordinary breakpoint
 checks; these observers do not enable a global instruction callback.
 
+A true marker result stops before the instruction. Resuming presents that
+marker again, allowing the consumer to acknowledge its captured stop with a
+false result. After false, native continuation suppresses repeated callbacks
+for that unattempted instruction across pre-block stops and translated-block
+exits that report no execution. It isolates the continuation to one unchained
+instruction without masking guest interrupts. A genuine later visit is
+reported again even when the PC and every register have identical values.
+Ordinary false callbacks use the same continuation rule without a preceding
+captured stop. Finite stepping follows this rule as well.
+
+This is an instruction-attempt contract, not a guarantee of successful
+architectural retirement. A return from the isolated instruction or an
+execution-helper exception ends the attempt; a guest exception can prevent
+retirement. Internal helper retries can therefore begin a new attempt.
+Pre-execution block vetoes and no-start translated-block exits retain the
+continuation. Reset, exception delivery, explicit PC/register changes,
+execution-state or clock restore, and marker replacement discard it, including
+changes that retain the same numeric PC. A host stop never forces an
+instruction to execute. External clock advancement alone retains continuation.
+
 For one fixed virtual-memory write range, use
 `qemu_connect_write_watchpoint(address, length, callback)`. It uses QEMU's
 native virtual watchpoint path: it does not replace or remap RAM, and the
@@ -878,3 +898,422 @@ rearm its next deadline. Expiry alone does not assert a CPU interrupt.
 Host pauses freeze this clock; external execution stops remain wall-clock
 controlled. Closing disconnects the callback and frees its native timer.
 Board-backed sessions do not expose this standalone timer facility.
+
+### Deterministic shared functional clock
+
+Standalone callers may opt into fixed-shift QEMU instruction accounting before
+the CPU is created:
+
+```python
+emu = Hedgehog(HEDGEHOG_ARCH_ARM64, 0, cpu_type='max',
+               deterministic_clock={'domain_id': 17, 'epoch': 1, 'shift': 2})
+```
+
+`domain_id` and `epoch` are nonzero unsigned 64-bit caller identities. `shift`
+is 0 through 10: one QEMU-accounted instruction contributes `2**shift`
+nanoseconds of functional time. This is a deterministic model, not a claim of
+hardware cycle accuracy or a precise architectural retired-instruction count.
+The mode is QEMU precise icount, with `sleep=off,align=off`. Configuration is
+process global and must precede QEMU initialization. One standalone CPU group owns
+the domain; board-backed or additional owners are rejected. Ordinary sessions
+without this option retain their previous clock behavior.
+
+`qemu_run(0)` retains normal native execution and interrupt handling. The
+existing finite instruction-budget API remains a separate single-step debug
+facility that suppresses IRQ delivery. Under deterministic mode an accepted
+`WFI` returns `QEMU_HEDGEHOG_RUN_HALTED`: an embedding scheduler must check all
+its external execution engines before deciding that the whole system waits.
+There is no background deterministic-clock dispatcher or automatic idle warp.
+Host sleeps and event polling do not advance guest time.
+
+`qemu_deterministic_clock_state()` observes the versioned clock packet. The
+packet contains `version`, `size`, `domain_id`, `epoch`, `shift`, `mode` (1 for
+precise icount), `instruction_count` (native CPU only),
+`external_instructions`, `idle_ns`, `bias_ns` and `clock_ns`. Its identities are:
+
+```
+bias_ns = external_instructions * (2**shift) + idle_ns
+clock_ns = instruction_count * (2**shift) + bias_ns
+```
+
+Observation at a stopped boundary or an owner callback where QEMU permits I/O
+accounts already executed native work, without executing another instruction
+or adding a read-dependent stride. Unsupported callback or concurrent host
+contexts are rejected safely. The older error-less C virtual-clock getter
+returns -1 for an unsafe in-instruction read under deterministic mode.
+
+`qemu_advance_external_clock(instructions)` accounts explicitly supplied
+completed functional instructions on the same native clock while its owner is
+stopped. It dispatches due native timers but does not run the native CPU. It
+must be called exactly once by the external execution engine's retirement
+owner, not again at slice completion. Each external instruction has the same
+fixed functional duration; alternative per-engine rates are not implemented.
+
+After **all** engines genuinely wait,
+`qemu_advance_idle_clock(external_deadline_ns=-1)` advances to the earliest
+queued native virtual timer or supplied absolute external deadline. It returns
+false without changing time when neither exists. It never uses host elapsed
+time. Native timer callbacks still deliver on the direct-run caller; a later
+`qemu_run(0)` services their queued observations. The scheduler must distinguish
+pending work and timer outputs from a fully idle cohort.
+
+`qemu_validate_deterministic_clock(state)` performs pure stopped-state
+validation. It rejects unknown/older schemas, domain, epoch, mode or shift
+mismatches, missing/extra fields, negative values and overflowing or
+inconsistent arithmetic. It accepts a compatible historical counter value;
+the current clock need not already equal the saved clock.
+`qemu_restore_deterministic_clock(state)` validates again and restores only the
+clock, without dispatching timers or changing CPU registers. A complete
+embedding checkpoint must preflight all components, restore this master clock
+first, then restore architectural/device timers and the external execution
+ledger. `qemu_restore_arm_generic_timers()` requires an exact master-clock
+match in deterministic mode; it cannot replace or independently rewind the
+clock domain. Package/native implementation and component identities belong
+in the embedding checkpoint provenance as well as this clock packet.
+
+### ARM wait-state snapshots
+
+Restoring a PC and general registers does not restore whether a CPU can run.
+A standalone AArch64 caller can capture the actual native wait state with
+`qemu_arm_wait_state()`. This is a separate versioned packet; the existing
+`qemu_restore_arm_execution_state()` translation-register ABI is unchanged.
+
+The version-1 packet has an 80-byte native layout and these exact fields:
+
+| Fields | Representation |
+| --- | --- |
+| `version`, `size` | Unsigned 32-bit; 1 and 80 |
+| `halted`, `event_register` | Unsigned 32-bit booleans, 0 or 1 |
+| `halt_reason` | Unsigned 32-bit: not halted 0, PSCI 1, WFI 2, WFE 3 |
+| `power_state` | Unsigned 32-bit: stable on 0 or off 1 |
+| `interrupt_request`, `irq_line_state` | Unsigned 32-bit captured native latches |
+| `virtual_clock_ns` | Nonnegative signed 64-bit clock phase reference |
+| `wfxt_deadline_ns` | Signed 64-bit actual native expiry; -1 means not pending |
+| `cntkctl_el1`, `cnthctl_el2`, `cntvoff_el2`, `cntpoff_el2` | Unsigned 64-bit timer/event controls and offsets |
+
+The WFxT timer also implements event-stream deadlines.
+An expired timed WFE can legitimately be captured as halted with reason 0 and
+a pending EXITTB request. The packet preserves this wake-pending state, rather
+than blindly clearing or asserting the halted flag. WFE's event register is
+also retained and is consumed by actual guest WFE execution.
+
+The supported request mask is 0x1b5e: ARM HARD, FIQ, VIRQ, VFIQ, NMI, VINMI,
+VFNMI, VSERR and EXITTB. The supported input-line mask is 0x125a: HARD, FIQ,
+VIRQ, VFIQ, NMI and VINMI. These are independent captured values; the embedding
+HARD-request API does not itself update ARM's GPIO input-line mirror.
+Host debug, halt, reset and unknown request bits are unsupported. Power off
+requires a halted PSCI state. A powered-on runnable state requires reason 0;
+a powered-on halted state requires WFI/WFE or a pending EXITTB timeout wake.
+
+Capture and all wait-state operations require a stopped standalone AArch64
+owner, no pending architectural exception, no queued CPU work/reset and stable
+power state. Active execution, power-on-pending and unsupported combinations
+are explicit errors. A pending deadline requires a native WFxT timer object.
+Ordinary setup or memory mapping can briefly leave queued QEMU CPU work;
+an embedding may wait for quiescent admission with a bounded host timeout.
+Validation does not drain that queue, discard a reset, or execute guest work.
+
+`qemu_validate_arm_wait_state(packet)` performs pure historical validation.
+Its clock phase and controls need not already equal the live CPU. Validate
+the complete embedding checkpoint, including its clock/CPU/device identities
+and cross-component phase references, before making any restoration changes.
+
+Restore in this order:
+
+1. Restore the authoritative deterministic clock, if selected.
+2. Restore guest RAM, general registers and translation/execution context.
+3. Call `qemu_restore_arm_wait_configuration(packet)` to restore the four
+   timer/event controls before generic-timer scheduling is recalculated.
+4. Restore captured generic timers with `qemu_restore_arm_generic_timers()`.
+5. Call `qemu_restore_arm_wait_state(packet)` last to restore captured power,
+   halted/reason/event/interrupt latches and rearm or delete the WFxT timer.
+
+Configuration restore requires the saved clock already restored in icount
+mode. In ordinary host-paced mode, generic-timer restore sets the clock phase,
+so configuration restore permits a historical phase until that step. Final
+wait restoration always requires the exact saved clock and four controls;
+all checks occur before it changes any guest state.
+
+A complete embedding checkpoint must also preserve its peripherals,
+interrupt routing and observation queues. Standalone firmware-driven PSCI
+power transitions have not been exercised by the native replay tests.
+
+### Loaded native library identity
+
+`qemu_native_library_identity()` returns a defensive record with `name`, `size`
+and `sha256` for the native library selected when this backend was created.
+The name is a stable library basename, without an installation path. The
+record is cached at loading time, so replacing a package directory later does
+not misidentify an existing engine's mapped native code as the new library.
+Mutating a returned record does not change the cached identity.
+
+Explicit and packaged file paths are hashed before loading. Linux ELF loader
+metadata verifies that the returned handle maps that file. A reused old mapping,
+changed file or missing metadata rejects creation. Native library files must
+remain immutable while loaded: replace them atomically.
+
+A bare soname follows the dynamic loader's search rules; the identity method
+raises if its file cannot be resolved. Select a resolved native path when
+provenance is required.
+
+The record identifies native code only. An embedding checkpoint must also
+bind the matching Python SDK sources and its other implementation identities.
+
+### Direct-run CPU work ownership
+
+Standalone direct execution owns CPU work until the native run returns.
+Admission waits for scheduler work already in progress before enabling guest
+time; cancellation during that wait executes no guest instructions. Snapshots
+and stopped clock mutations reject in-flight scheduler work even when its
+queue is empty.
+
+### Clearing an exclusive reservation
+
+`qemu_clear_exclusive_reservation()` clears the local exclusive reservations
+of a standalone ARM or AArch64 CPU group. Success returns `None`; rejection
+raises without mutation.
+
+Admission is checked under BQL, held through the clear. The CPU must be stopped,
+or the caller must be the active direct-run owner at a safe synchronous callback:
+either `CPU.running` is false, or `CPU.neg.can_do_io` is true. BQL acquisition
+is nonblocking; a caller that already held BQL retains it on return.
+Foreign running threads, unsupported architectures, board-backed backends and
+already-admitted scheduler work are rejected without mutation. Active scheduler
+work raises `HedgehogError` with errno 20 and message
+`exclusive reservation clear has active CPU work`, even if its queue entry has
+already been popped.
+
+Success is a point-in-time invalidation under BQL, not a quiescence certificate.
+Pending reset and queued work are neither consumed nor rejected merely because
+they are pending. The embedding must serialize migration, saved-state restore,
+plugins and custom callbacks that could restore a previous reservation.
+
+Retry contention only at a stopped, serialized host boundary with a host
+deadline. Never spin or wait inside a native callback. Wait-state and checkpoint
+APIs retain their stronger quiescence checks.
+
+A host DMA writer may call this API in its synchronous MMIO callback, then write
+canonical RAM before returning to guest execution. The embedding must serialize
+that entire sequence and notify any separately modeled reservation monitors.
+`mem_write` itself does not automatically invalidate reservations. Outside a
+callback the embedding must also exclude resume between clear and write.
+
+Repeated clears are idempotent. Existing ARM
+execution/wait packets do not capture exclusive reservations. An embedding that
+normalizes reservations at host boundaries must clear on both ordinary admission
+and admission after restore, and identify that policy in its checkpoint contract.
+Clearing only on restore would change replay behavior. Exact reservation
+preservation requires a separate snapshot contract.
+
+### Standalone CPU groups
+
+`cpu_configs` constructs several native CPUs in one standalone machine. Each
+entry accepts `cpu_type` (defaulting to the constructor's type) and a
+`properties` dictionary of pre-realization QOM properties. String, integer and
+boolean values are accepted. The array contains 1 through 256 entries. Board
+machine selection and `cpu_configs` are separate, mutually exclusive modes.
+The configuration is passed before native machine/accelerator initialization,
+so both counted and uncounted groups use the declared topology with serialized
+TCG. The current architectural power and identity adapters are implemented for
+ARM; an unsupported target reports that capability as unavailable.
+
+```python
+machine = Hedgehog(HEDGEHOG_ARCH_ARM64, 0, cpu_type="max",
+    cpu_configs=[
+        {"properties": {"mp-affinity": 0, "start-powered-off": False}},
+        {"properties": {"mp-affinity": 1, "start-powered-off": True}},
+    ], deterministic_clock={"domain_id": 1, "epoch": 1, "shift": 3})
+boot, secondary = machine.cpus
+for cpu in machine.cpus:
+    cpu.qemu_set_aarch64_reset_state(current_el=3, secure=True)
+```
+
+The QEMU machine's SMP count is configured before realizing its CPUs. Explicit
+per-CPU properties, including `core-count`, remain authoritative. CPU models,
+affinity maps, reset vectors and peripheral release policy are caller inputs;
+the backend has no target-specific power register or firmware recipe.
+
+`machine.cpus` is a tuple of borrowed Hedgehog-compatible CPU views;
+`machine.cpus[0] is machine`. Each view exposes `cpu_index`, `cpu_count`, and
+the existing register, execution, reset, hook, IRQ, timer and observer methods.
+RAM/MMIO mappings and physical dirty logging have one root owner. Guest stores
+from every CPU update that common backing, while registers, translations,
+interrupt state and observer queues remain per CPU. Native execution admits
+one core at a time using serialized TCG.
+
+Raw register access uses each selected CPU's complete registered GDB banks,
+including coprocessor and vector registers. Register IDs and widths are model
+specific. Reads require enough output space; byte writes require exactly the
+native register width and reject short or oversized packets before mutation.
+Integer writes query that CPU's native width, pad with zeros and reject overflow.
+Use `reg_read_bytes`/`reg_write` with raw bytes for a vector or other wide
+register when building a complete architectural checkpoint.
+
+Use `cpu.qemu_run(...)` to resume the core's current PC. A powered-off core
+returns native HALTED without executing; ordinary IRQs do not power it on.
+`emu_start` also leaves an off core's PC untouched. A device model may post:
+
+```python
+secondary.qemu_request_cpu_power(True, reset=True)
+```
+
+This changes only a pending control queue. The next `qemu_run` on that CPU
+commits the power/reset at a stopped boundary and follows the CPU's configured
+hardware reset path. A reset observer
+is delivered on that CPU's run caller outside BQL. Power-off uses
+`qemu_request_cpu_power(False, reset=False)`. Reasserting power-on without a
+reset on an already on CPU does not wake an architectural wait. The backend
+does not implement PSCI or the device's power-state machine.
+
+Per-view system-call and wait events include `cpu_index`; output callbacks
+remain per-view `(output_index, asserted)`. A shared MMIO callback may query
+`machine.qemu_current_cpu_index()` for its actual guest source, or `None`
+outside guest execution. Cross-CPU IRQ input is safe from a modeled callback.
+Posting a release never recursively executes the target CPU inside that
+callback. A multi-CPU run returns at WFI/WFE so another runnable core can run.
+An off CPU's queued host-visible timer/output events are still delivered by
+its run caller, without powering it on or executing guest instructions.
+The embedding still owns its scheduling policy and external wall deadline.
+Positive `qemu_run` instruction budgets retain the existing exact debug-step
+behavior, including `SSTEP_NOIRQ`; they are not ordinary interrupt-enabled
+scheduling quanta. For interrupt-enabled execution, use `qemu_run(0)` and
+an embedding-owned stop/yield boundary. A block hook may request a turn stop;
+`qemu_reset_stop()` on that CPU permits its later continuation.
+
+`qemu_cpu_power_state()` exposes a version1, 56-byte native packet with power,
+pending power/reset controls, halt/runnable state and pending observer events.
+The per-CPU `instruction_count` is valid only when `instruction_count_valid`
+is set, currently with the instruction-count clock. All views observe the
+same global clock; it counts aggregate native retirements and enrolled external
+work once, rather than providing an independent clock per core.
+
+`qemu_arm_cpu_identity()` returns a separate read-only version1, 48-byte packet
+containing actual native `affinity` (the CPU's `mp-affinity` property), `midr`,
+`vmpidr_el2`, `vpidr_el2` and `current_el`, plus `cpu_index`. It reads target state directly
+without executing a guest MRS, changing a stored CPREG or servicing timers.
+It therefore distinguishes physical configuration from the guest's virtualized
+MPIDR view. Observe it while stopped or at the owning CPU's I/O boundary.
+`qemu_validate_arm_cpu_identity(packet)` validates historical schema and
+physical CPU identity without mutation. With the entire group stopped,
+`qemu_restore_arm_virtual_identity(packet)` restores only the captured native
+VMPIDR/VPIDR registers. It does not change physical affinity, MIDR, or current
+EL. Include this per-core token in a complete architectural checkpoint; the
+legacy unversioned execution-state packet is deliberately unchanged.
+
+`qemu_aarch64_cp_reg_state()` captures the selected CPU's Hedgehog-owned
+stored CPREG bank, including explicit stored overrides. It does not enumerate
+QEMU's ordinary architectural CPREGs. The token contains `version: 1` and a
+`registers` list sorted by encoding, with integer fields `opc0`, `opc1`, `crn`,
+`crm`, `opc2`, `reset_value` and `value` for every registered stored entry.
+An unconfigured bank has an empty list. Include this token separately for
+every CPU when stored registers are part of the embedding's configuration.
+
+`qemu_validate_aarch64_cp_reg_state(token)` purely validates ranges, schema,
+ordering and identical registered encodings/reset values; saved live values
+may differ from current values. `qemu_restore_aarch64_cp_reg_state(token)`
+validates the entire token before changing any live value. It restores only
+the stored bank, without redefining access metadata, changing reset values,
+or replaying host setup/reset effects on physical CPU properties or clocks.
+All three operations require a stopped standalone group without active native
+CPU work. BQL protects the bank from queued work while the operation runs;
+pending architectural work still requires separate checkpoint admission.
+
+A complete embedding checkpoint owns shared RAM and the global clock once,
+plus every core's own register/system/timer/wait state and control packet.
+`qemu_validate_cpu_control_state(packet)` purely checks historical packet
+compatibility; `qemu_restore_cpu_control_state(packet)` restores only queued
+host controls and accounting after matching architectural power/wait state
+has been restored. Observer payload queues are not checkpointed: packets with
+`events_pending != 0` are rejected, so drain delivery before capture. Never
+restore CPU0's register packet into its siblings. Idle clock advance for a
+CPU group also requires every core to be powered off or genuinely waiting
+without pending work, controls or events.
+
+`qemu_clear_exclusive_reservation()` on any view validates the entire group
+before clearing every core's local monitor under one BQL admission. Its
+existing failure-before-mutation ownership contract is retained; host or
+companion writes must invoke it as required by their coherent-memory contract.
+It admits the actual same-group owner I/O boundary, even when a sibling CPU
+caused a shared callback. Close the root owner after all native work stops.
+
+
+### Original system-call observer state
+
+The observer's pending original requests and sequence counters are embedding
+transport state, separate from CPU architectural registers. The public helpers
+`qemu_system_call_observer_state()`,
+`qemu_validate_system_call_observer_state(packet)` and
+`qemu_restore_system_call_observer_state(packet)` capture, validate and restore
+that state for every configured standalone CPU. Validation and restore do not
+run instructions or dispatch callbacks. Restore is atomic across the group;
+allocation or schema failure leaves all existing queues unchanged.
+Callbacks and opaque host pointers are never serialized or re-registered.
+
+These three operations require a strictly stopped group, no direct runner or
+callback, and no queued CPU work, reset/power action or undelivered observer/
+output/wait/timer event. They never drain work to satisfy admission. Observer
+registration must already match the saved per-core enabled state. Capture does
+not consume pending calls. The embedding must restore matching architectural
+and device state separately.
+
+The version1 packet is `{'version': 1, 'cpus': [...]}` with ordered core records:
+`cpu_index`, `observer_enabled`, `observer_sequence`, `dropped_events`,
+`dropped_pending`, and `pending`. Each pending list preserves native order and
+contains complete original request records with `sequence`, `phase='request'`,
+`instruction`, `pc`, `return_pc`, `source_el`, `target_el`, `return_el=None`,
+`immediate`, eight `registers`, and `routed`. A request's current routed/target
+state may advance before its initially unknown-target request event is delivered.
+Compare original identity/input fields when correlating those observations;
+do not require an advanced target EL to equal the initial event's `None`.
+
+Unknown fields, wrong topology/configuration, malformed counts/widths/enums,
+contradictory route markers, duplicate/out-of-order IDs and impossible counters
+are rejected. Pending storage is bounded to 4,096 entries per core. The native
+sequence does not wrap: `UINT64_MAX` is a terminal exhausted sentinel; capture
+and probes fail explicitly there. A valid historical restore can recover that
+state without fabricating a new request ID. Ordinary CPU reset discards pending
+calls while retaining its sequence; setup-only observer reconnection has its
+separate clear/reset semantics.
+
+### Exact original-request status
+
+`qemu_system_call_request_status(sequence)` is a distinct read-only operation
+at a stopped or proven current group-owner I/O/observer boundary. It returns
+an immutable mapping containing `version`, `cpu_index`, queried `sequence`,
+`observer_enabled`, `observer_sequence`, `dropped_events`, `dropped_pending`,
+`present`, and an immutable original `request` mapping or `None`. Registers in
+that request are a tuple. It queries the already bound physical core without
+selecting or executing any core. Foreign/unsafe access is rejected.
+
+The current direct-run owner at a proven stopped/I/O callback boundary may
+wait for BQL to copy this status. Native host observers run outside BQL; this
+wait preserves their group lease and releases Python's GIL in the ctypes call.
+Strict full-state operations and stopped callers without that direct-run lease
+retain nonblocking BQL admission.
+
+At a leased callback with every CPU out of native execution, queued CPU
+maintenance may still be finishing. Request inspection waits for that work to
+release BQL and finish before validating and copying status. It does not drain
+work or execute a CPU. An executing owner's I/O callback does not wait for
+active maintenance, since exclusive work may itself need that CPU to stop.
+
+A missing request remains missing, including one evicted from the bounded
+pending queue. Drop counters never reconstruct it or imply a response. A caller
+that needs a live original token must check native presence before acting and
+invalidate its own mirror on absence/error. The query leaves observer and guest
+state unchanged.
+
+All four helpers require the complete native capability. Partial native ABIs
+are rejected during SDK binding; older libraries remain usable for legacy APIs.
+Use stopped capture and validation to check support, rather than calling restore.
+
+Observer checkpoint counters also obey necessary FIFO-history bounds. For
+request high-water R, pending count P and capacity K=4096, pending drops Dp
+cannot exceed max(0,R-K); Dp+P cannot exceed R; every retained original ID is
+larger than Dp. Matching completions number at most R-Dp-P, so delivery drops
+De cannot exceed max(0,2R-Dp-P-K). Native validation computes this mathematical
+bound without uint64 wrap, saturating only the final upper bound when it
+exceeds the counter width. The SDK uses exact integer arithmetic. Resets clear
+pending entries without inventing completions; reconnect clears the counted
+history. These are necessary admission bounds, not reconstruction of an
+unretained event trace or proof of whole-machine checkpoint coherence.

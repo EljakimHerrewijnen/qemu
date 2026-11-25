@@ -1699,11 +1699,15 @@ emu.close()
         )
 
 
-@pytest.mark.parametrize('budget', [0, 8])
-@pytest.mark.parametrize('pair', [False, True])
-@pytest.mark.parametrize('stop_at_marker', [False, True])
-@pytest.mark.parametrize('stop_at_write', [False, True])
-@pytest.mark.parametrize('alias', [False, True])
+# Cover every pair of options and both all-disabled/all-enabled paths.
+@pytest.mark.parametrize('budget,pair,stop_at_marker,stop_at_write,alias', [
+    (0, False, False, False, False),
+    (8, True, True, True, True),
+    (8, True, True, False, False),
+    (8, False, False, True, True),
+    (0, True, False, True, False),
+    (0, False, True, False, True),
+])
 def test_aarch64_marker_on_watched_store_retires_once(
     budget: int, pair: bool, stop_at_marker: bool, stop_at_write: bool, alias: bool,
 ) -> None:

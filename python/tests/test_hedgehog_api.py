@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
+import copy
 import ctypes
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import Callable, Dict, List, Optional, Tuple, cast
 
 import pytest
@@ -16,6 +17,7 @@ from qemu.hedgehog.backend import (
     NativeBackend,
     _configure_library_api,
     _maybe_wrap_invalid_hook,
+    _observer_state_argument,
 )
 from qemu.hedgehog.constants import (
     QEMU_MEMTX_DECODE_ERROR,
@@ -195,6 +197,10 @@ class FakeBackend:
 
     def restore_arm_execution_state(self, state: Dict[str, int]) -> bool:
         self.restored_arm_execution_state = dict(state)
+        return True
+
+    def clear_exclusive_reservation(self) -> bool:
+        self.events.append(('clear_exclusive_reservation',))
         return True
 
     def set_invalid_insn_hook(
@@ -627,6 +633,48 @@ def test_aarch64_integer_reg_write_rejects_values_too_wide_for_register() -> Non
         uc.reg_write(33, 1 << 32)
 
 
+def test_integer_reg_write_uses_backend_width_for_model_specific_banks() -> None:
+    class SizedBackend(FakeBackend):
+        def reg_size(self, regno: int) -> Optional[int]:
+            return {500: 16, 501: 4}.get(regno)
+
+    backend = SizedBackend()
+    uc = Hedgehog(HEDGEHOG_ARCH_ARM64, HEDGEHOG_MODE_ARM, backend=backend)
+    for register, size in ((500, 16), (501, 4)):
+        uc.reg_write(register, 0)
+        assert backend._regs[register] == bytes(size)
+        value = (1 << (8 * size - 1)) + 7
+        uc.reg_write(register, value)
+        assert backend._regs[register] == value.to_bytes(size, 'little')
+        with pytest.raises(HedgehogError, match='does not fit register'):
+            uc.reg_write(register, 1 << (8 * size))
+        assert backend._regs[register] == value.to_bytes(size, 'little')
+
+
+def test_stored_cpreg_packet_marshalling_and_pure_schema_rejections() -> None:
+    from qemu.hedgehog.backend import _aarch64_cp_reg_state_argument
+
+    packet = {'version': 1, 'registers': [dict(
+        opc0=3, opc1=7, crn=15, crm=14, opc2=5,
+        reset_value=(1 << 64) - 1, value=0)]}
+    native = _aarch64_cp_reg_state_argument(packet)
+    assert len(native) == 1 and native[0].reserved == 0
+    assert native[0].reset_value == (1 << 64) - 1 and native[0].value == 0
+    assert len(_aarch64_cp_reg_state_argument({'version': 1, 'registers': []})) == 0
+    for malformed in (
+        {'version': True, 'registers': []},
+        {'version': 2, 'registers': []},
+        {'version': 1, 'registers': {}},
+        {'version': 1, 'registers': [], 'extra': 0},
+        {'version': 1, 'registers': [dict(packet['registers'][0], value=-1)]},
+        {'version': 1, 'registers': [dict(packet['registers'][0], opc1=8)]},
+        {'version': 1, 'registers': [dict(packet['registers'][0], value=1 << 64)]},
+        {'version': 1, 'registers': packet['registers'] * 2},
+    ):
+        with pytest.raises(HedgehogError):
+            _aarch64_cp_reg_state_argument(malformed)
+
+
 def test_coverage_block_mode_collects_unique_blocks() -> None:
     backend = FakeBackend()
     backend.exec_sequence = [0x1000, 0x1004, 0x1000]
@@ -744,6 +792,7 @@ def test_machine_type_is_forwarded(monkeypatch: pytest.MonkeyPatch) -> None:
         chardevs: Optional[Dict[str, str]] = None,
         property_bindings: Optional[Dict[str, Dict[str, str]]] = None,
         serial_backends: Optional[Dict[int, str]] = None,
+        deterministic_clock: Optional[Dict[str, int]] = None,
     ) -> FakeBackend:
         captured['cpu_type'] = cpu_type
         captured['machine_type'] = machine_type
@@ -751,6 +800,7 @@ def test_machine_type_is_forwarded(monkeypatch: pytest.MonkeyPatch) -> None:
         captured['chardevs'] = chardevs
         captured['property_bindings'] = property_bindings
         captured['serial_backends'] = serial_backends
+        captured['deterministic_clock'] = deterministic_clock
         return backend
 
     monkeypatch.setattr('qemu.hedgehog.api.NativeBackend.create', fake_create)
@@ -759,9 +809,11 @@ def test_machine_type_is_forwarded(monkeypatch: pytest.MonkeyPatch) -> None:
         HEDGEHOG_ARCH_X86,
         HEDGEHOG_MODE_64,
         machine_type='none',
+        deterministic_clock={'domain_id': 7, 'epoch': 3, 'shift': 2},
     )
 
     assert captured['machine_type'] == 'none'
+    assert captured['deterministic_clock'] == {'domain_id': 7, 'epoch': 3, 'shift': 2}
     uc.close()
 
 
@@ -778,6 +830,7 @@ def test_native_create_forwards_chardev_configuration(
         chardevs: Optional[Dict[str, str]] = None,
         property_bindings: Optional[Dict[str, Dict[str, str]]] = None,
         serial_backends: Optional[Dict[int, str]] = None,
+        deterministic_clock: Optional[Dict[str, int]] = None,
     ) -> FakeBackend:
         captured['cpu_type'] = cpu_type
         captured['machine_type'] = machine_type
@@ -1208,6 +1261,183 @@ def test_native_backend_close_detaches_callbacks_without_freeing() -> None:
     assert len(fake_lib.hedgehog_backend_set_invalid_mem_hook.calls) == 1
 
 
+def test_arm_wait_public_api_forwards_capture_validation_and_restore() -> None:
+    backend = FakeBackend()
+    packet = {'version': 1, 'size': 80}
+    calls = []
+    backend.arm_wait_state = lambda: packet
+    backend.validate_arm_wait_state = lambda value: calls.append(('validate', value)) or True
+    backend.restore_arm_wait_configuration = lambda value: calls.append(('configuration', value)) or True
+    backend.restore_arm_wait_state = lambda value: calls.append(('restore', value)) or True
+    emu = Hedgehog(HEDGEHOG_ARCH_ARM64, HEDGEHOG_MODE_ARM, backend=backend)
+    assert emu.qemu_arm_wait_state() is packet
+    emu.qemu_validate_arm_wait_state(packet)
+    emu.qemu_restore_arm_wait_configuration(packet)
+    emu.qemu_restore_arm_wait_state(packet)
+    assert calls == [('validate', packet), ('configuration', packet), ('restore', packet)]
+    backend.restore_arm_wait_state = lambda value: False
+    with pytest.raises(HedgehogError, match='restore rejected'):
+        emu.qemu_restore_arm_wait_state(packet)
+    emu.close()
+
+
+@pytest.mark.parametrize(('name', 'value'), [
+    ('version', True), ('halted', False), ('size', 1 << 32),
+    ('virtual_clock_ns', -1), ('wfxt_deadline_ns', -2),
+    ('wfxt_deadline_ns', 1 << 63), ('cntvoff_el2', -1),
+    ('cntpoff_el2', 1 << 64),
+])
+def test_arm_wait_sdk_rejects_invalid_representation_before_native(name, value) -> None:
+    from qemu.hedgehog.backend import _ArmWaitState
+    fake_lib = _make_fake_native_library()
+    function = _FakeNativeFunction(True)
+    fake_lib.hedgehog_backend_restore_arm_wait_state = function
+    backend = NativeBackend(fake_lib, 0x1234)
+    packet = {field: 0 for field, _ in _ArmWaitState._fields_}
+    packet.update(version=1, size=80, wfxt_deadline_ns=-1)
+    packet[name] = value
+    with pytest.raises(HedgehogError, match='ARM wait-state field'):
+        backend.restore_arm_wait_state(packet)
+    assert not function.calls
+    backend.close()
+
+
+def test_arm_wait_sdk_rejects_unknown_or_incomplete_schema() -> None:
+    from qemu.hedgehog.backend import _ArmWaitState, _arm_wait_state_argument
+    packet = {field: 0 for field, _ in _ArmWaitState._fields_}
+    packet.update(version=1, size=80, wfxt_deadline_ns=-1)
+    assert ctypes.sizeof(_arm_wait_state_argument(packet)) == 80
+    for invalid in ({}, dict(packet, unknown=0),
+                    {field: value for field, value in packet.items() if field != 'halted'}):
+        with pytest.raises(HedgehogError, match='schema'):
+            _arm_wait_state_argument(invalid)
+
+
+def test_atomic_library_replacement_rejects_reused_loader_mapping(tmp_path) -> None:
+    import hashlib
+    import shutil
+    import subprocess
+    import sys
+    from qemu.hedgehog.backend import _load_native_library
+
+    compiler = shutil.which('cc')
+    if not sys.platform.startswith('linux') or compiler is None:
+        pytest.skip('requires Linux ELF loader metadata and a host C compiler')
+    installed = tmp_path / 'installed.so'
+    replacement = tmp_path / 'replacement.so'
+    for version, output in ((1, installed), (2, replacement)):
+        source = tmp_path / f'version{version}.c'
+        source.write_text(f'int identity_marker(void) {{ return {version}; }}\n')
+        subprocess.run([compiler, '-shared', '-fPIC', '-o', str(output), str(source)],
+                       check=True, capture_output=True, timeout=10)
+
+    first = _load_native_library(str(installed))
+    original = dict(first._hedgehog_native_identity)
+    assert first.identity_marker() == 1
+    assert original['sha256'] == hashlib.sha256(installed.read_bytes()).hexdigest()
+    replacement.replace(installed)
+    replacement_hash = hashlib.sha256(installed.read_bytes()).hexdigest()
+    assert replacement_hash != original['sha256']
+
+    # dlopen can return the old handle despite a valid atomic installation.
+    reused = ctypes.CDLL(str(installed))
+    assert reused._handle == first._handle and reused.identity_marker() == 1
+    with pytest.raises(HedgehogError, match='mapping differs.*restart the process'):
+        _load_native_library(str(installed))
+    assert first._hedgehog_native_identity == original
+    assert first.identity_marker() == 1
+
+    fresh_path = tmp_path / 'fresh.so'
+    shutil.copyfile(installed, fresh_path)
+    fresh = _load_native_library(str(fresh_path))
+    assert fresh.identity_marker() == 2
+    assert fresh._hedgehog_native_identity == {
+        'name': fresh_path.name, 'size': fresh_path.stat().st_size,
+        'sha256': replacement_hash,
+    }
+
+
+
+def test_native_file_identity_is_cached_defensive_and_install_path_independent(
+    monkeypatch: pytest.MonkeyPatch, tmp_path,
+) -> None:
+    import hashlib
+    from qemu.hedgehog import backend as module
+    path = tmp_path / 'synthetic-backend.so'
+    original = b'first synthetic native image'
+    path.write_bytes(original)
+    fake = _make_fake_native_library()
+    monkeypatch.delenv('QEMU_HEDGEHOG_BACKEND_LIBRARY', raising=False)
+    monkeypatch.setattr(module, '_packaged_library_candidates', lambda: [])
+    monkeypatch.setattr(module.ctypes.util, 'find_library', lambda name: None)
+    monkeypatch.setattr(module.ctypes, 'CDLL', lambda candidate: fake)
+    monkeypatch.setattr(module, '_native_loaded_file_id',
+                        lambda lib: (path.stat().st_dev, path.stat().st_ino))
+    lib = module._load_native_library(str(path))
+    backend = NativeBackend(lib, 0x1234)
+    expected = {'name': path.name, 'size': len(original),
+                'sha256': hashlib.sha256(original).hexdigest()}
+    assert backend.native_library_identity() == expected
+    replacement = tmp_path / 'replacement'
+    replacement.write_bytes(b'new native image at same installation name')
+    replacement.replace(path)
+    assert backend.native_library_identity() == expected
+    returned = backend.native_library_identity()
+    returned['name'] = 'changed by caller'
+    assert backend.native_library_identity() == expected
+    emu = Hedgehog(HEDGEHOG_ARCH_ARM64, HEDGEHOG_MODE_ARM, backend=backend)
+    assert emu.qemu_native_library_identity() == expected
+    emu.close()
+
+
+def test_unresolved_native_soname_never_hashes_a_cwd_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path,
+) -> None:
+    from qemu.hedgehog import backend as module
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / 'synthetic-backend.so').write_bytes(b'unrelated cwd file')
+    fake = _make_fake_native_library()
+    monkeypatch.delenv('QEMU_HEDGEHOG_BACKEND_LIBRARY', raising=False)
+    monkeypatch.setattr(module, '_packaged_library_candidates', lambda: [])
+    monkeypatch.setattr(module.ctypes.util, 'find_library', lambda name: None)
+    monkeypatch.setattr(module.ctypes, 'CDLL', lambda candidate: fake)
+    backend = NativeBackend(module._load_native_library('synthetic-backend.so'), 0x1234)
+    with pytest.raises(HedgehogError, match='file identity is unavailable'):
+        backend.native_library_identity()
+    backend.close()
+
+
+def test_native_identity_rejects_replacement_during_loader_creation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path,
+) -> None:
+    from qemu.hedgehog import backend as module
+    path = tmp_path / 'synthetic-backend.so'
+    path.write_bytes(b'original')
+    def load(candidate):
+        replacement = tmp_path / 'replacement'
+        replacement.write_bytes(b'different native bytes')
+        replacement.replace(path)
+        return _make_fake_native_library()
+    monkeypatch.delenv('QEMU_HEDGEHOG_BACKEND_LIBRARY', raising=False)
+    monkeypatch.setattr(module, '_packaged_library_candidates', lambda: [])
+    monkeypatch.setattr(module.ctypes.util, 'find_library', lambda name: None)
+    monkeypatch.setattr(module.ctypes, 'CDLL', load)
+    with pytest.raises(HedgehogError, match='changed while loading'):
+        module._load_native_library(str(path))
+
+
+def test_native_identity_rejects_unavailable_mapping_metadata(
+    monkeypatch: pytest.MonkeyPatch, tmp_path,
+) -> None:
+    from qemu.hedgehog import backend as module
+    path = tmp_path / 'synthetic-backend.so'
+    path.write_bytes(b'immutable native image')
+    monkeypatch.setattr(module.ctypes, 'CDLL', lambda candidate: _make_fake_native_library())
+    monkeypatch.setattr(module, '_native_loaded_file_id', lambda lib: None)
+    with pytest.raises(HedgehogError, match='mapping identity is unavailable'):
+        module._load_native_library(str(path))
+
+
 def test_native_backend_operations_fail_after_close() -> None:
     fake_lib = _make_fake_native_library()
     backend = NativeBackend(fake_lib, 0x1234)
@@ -1216,3 +1446,113 @@ def test_native_backend_operations_fail_after_close() -> None:
 
     with pytest.raises(HedgehogError, match='has been closed'):
         backend.set_pc(0x1000)
+
+
+def test_clear_exclusive_reservation_sdk_forwarding_and_rejection() -> None:
+    backend = FakeBackend()
+    emulator = Hedgehog(HEDGEHOG_ARCH_ARM64, HEDGEHOG_MODE_ARM, backend=backend)
+    assert emulator.qemu_clear_exclusive_reservation() is None
+    assert backend.events == [('clear_exclusive_reservation',)]
+    backend.clear_exclusive_reservation = lambda: False
+    with pytest.raises(HedgehogError, match='exclusive reservation clear rejected'):
+        emulator.qemu_clear_exclusive_reservation()
+    assert backend.reset_stop_calls == 0
+    assert backend.cpu_reset_requests == 0
+    emulator.close()
+
+
+def test_clear_exclusive_reservation_native_signature_errors_and_close() -> None:
+    library = _make_fake_native_library()
+    function = _FakeNativeFunction(True)
+    library.hedgehog_backend_clear_exclusive_reservation = function
+    _configure_library_api(library)
+    assert function.argtypes == [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    assert function.restype is ctypes.c_bool
+    backend = NativeBackend(library, 0x1234)
+    assert backend.clear_exclusive_reservation()
+    assert len(function.calls) == 1 and function.calls[0][0] == backend._handle
+    function.return_value = False
+    with pytest.raises(HedgehogError, match='native state operation rejected'):
+        backend.clear_exclusive_reservation()
+    backend.close()
+    count = len(function.calls)
+    with pytest.raises(HedgehogError, match='has been closed'):
+        backend.clear_exclusive_reservation()
+    assert len(function.calls) == count
+    assert not library.hedgehog_backend_reset.calls
+    assert not library.hedgehog_backend_reset_stop.calls
+
+
+def test_clear_exclusive_reservation_missing_symbol_never_resets() -> None:
+    library = _make_fake_native_library()
+    _configure_library_api(library)
+    backend = NativeBackend(library, 0x1234)
+    with pytest.raises(RuntimeError, match='does not support'):
+        backend.clear_exclusive_reservation()
+    assert not library.hedgehog_backend_reset.calls
+    assert not library.hedgehog_backend_reset_stop.calls
+    backend.close()
+
+
+def _observer_packet():
+    request={'sequence':1,'phase':'request','instruction':'hvc','pc':0x100,
+             'return_pc':0x104,'source_el':1,'target_el':2,'return_el':None,
+             'immediate':0,'registers':list(range(8)),'routed':True}
+    return {'version':1,'cpus':[{'cpu_index':0,'observer_enabled':True,
+            'observer_sequence':2,'dropped_events':0,'dropped_pending':0,'pending':[request]}]}
+
+
+@pytest.mark.parametrize('case',range(15))
+def test_observer_schema_rejects_contradictions_before_native(case):
+    value=_observer_packet();core=value['cpus'][0];request=core['pending'][0]
+    if case==0:value['unknown']=0
+    elif case==1:value['version']=True
+    elif case==2:value['cpus']=tuple(value['cpus'])
+    elif case==3:core['cpu_index']=False
+    elif case==4:core['observer_enabled']=1
+    elif case==5:core['observer_sequence']=(1<<64)-1
+    elif case==6:core['dropped_pending']=3
+    elif case==7:core['dropped_events']=5
+    elif case==8:request['registers'][0]=True
+    elif case==9:request['instruction']=[]
+    elif case==10:request['return_el']=0
+    elif case==11:request['target_el']=None
+    elif case==12:request['sequence']=0
+    elif case==13:request['return_pc']=0x108
+    elif case==14:core['pending']=[request]*4097
+    with pytest.raises(HedgehogError):_observer_state_argument(value,1)
+
+
+def test_observer_request_order_and_abi_argument_copy():
+    from qemu.hedgehog.backend import _SystemCallRequestStatus
+
+    value=_observer_packet();core=value['cpus'][0]
+    second=copy.deepcopy(core['pending'][0]);core['pending'].append(second)
+    with pytest.raises(HedgehogError):_observer_state_argument(value,1)
+    second['sequence']=2
+    header,cores,pending=_observer_state_argument(value,1)
+    assert ctypes.sizeof(header)==24
+    assert ctypes.sizeof(cores[0])==48
+    assert ctypes.sizeof(pending[0])==120
+    assert ctypes.sizeof(_SystemCallRequestStatus)==176
+    value['cpus'][0]['pending'][0]['registers'][0]=99
+    assert pending[0].request.x[0]==0
+    assert header.pending_count==2 and cores[0].pending_count==2
+    core['pending'].reverse()
+    with pytest.raises(HedgehogError):_observer_state_argument(value,1)
+
+
+def test_observer_facade_preserves_native_backend_ownership():
+    class ObserverBackend(FakeBackend):
+        def system_call_observer_state(self):return _observer_packet()
+        def validate_system_call_observer_state(self,value):self.events.append(('validate',value))
+        def restore_system_call_observer_state(self,value):self.events.append(('restore',value))
+        def system_call_request_status(self,sequence):return MappingProxyType({'sequence':sequence,'present':False})
+    backend=ObserverBackend();h=Hedgehog(HEDGEHOG_ARCH_ARM64,0,backend=backend)
+    state=h.qemu_system_call_observer_state()
+    h.qemu_validate_system_call_observer_state(state);h.qemu_restore_system_call_observer_state(state)
+    assert backend.events[-2:]==[('validate',state),('restore',state)]
+    status=h.qemu_system_call_request_status(9)
+    assert status['sequence']==9 and status['present'] is False
+    with pytest.raises(TypeError):status['present']=True
+    h.close()

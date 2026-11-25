@@ -37,9 +37,21 @@ void hedgehog_exec_hook_unregister_backend(CPUState *cpu);
 void hedgehog_exec_hook_set_direct_run(CPUState *cpu, bool active);
 bool hedgehog_exec_hook_direct_run_active(CPUState *cpu);
 
-/* Consume the one resume pass after a Hedgehog instruction marker fired. */
-bool hedgehog_exec_hook_consume_instruction_marker_resume(CPUState *cpu,
-                                                          vaddr pc);
+/*
+ * Scheduler/direct-run ownership transitions require BQL. The work marker
+ * covers process_queued_cpu_work(), including exclusive work that drops BQL.
+ */
+bool hedgehog_exec_hook_begin_cpu_work(CPUState *cpu);
+void hedgehog_exec_hook_end_cpu_work(CPUState *cpu);
+bool hedgehog_exec_hook_cpu_work_active(CPUState *cpu);
+
+bool hedgehog_exec_hook_instruction_marker_resume_pending(CPUState *cpu,
+                                                        vaddr pc);
+void hedgehog_exec_hook_begin_instruction_marker_attempt(CPUState *cpu,
+                                                       vaddr pc);
+void hedgehog_exec_hook_end_instruction_marker_attempt(CPUState *cpu,
+                                                     bool started);
+void hedgehog_exec_hook_clear_instruction_marker_resume(CPUState *cpu);
 void hedgehog_exec_hook_resume_instruction_marker(CPUState *cpu, vaddr pc);
 void hedgehog_exec_hook_set_instruction_marker_filter(
     HedgehogBackend *uc, HedgehogInstructionMarkerFilterFunc filter_fn,

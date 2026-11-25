@@ -299,6 +299,8 @@ static bool check_for_breakpoints_slow(CPUState *cpu, vaddr pc,
 {
     CPUBreakpoint *bp;
     bool match_page = false;
+    bool marker_resume =
+        hedgehog_exec_hook_instruction_marker_resume_pending(cpu, pc);
 
     /*
      * Singlestep overrides breakpoints.
@@ -346,8 +348,9 @@ static bool check_for_breakpoints_slow(CPUState *cpu, vaddr pc,
                     continue;
                 }
                 if ((bp->flags & BP_HEDGEHOG_MARKER) &&
-                    hedgehog_exec_hook_consume_instruction_marker_resume(
-                        cpu, pc)) {
+                    marker_resume) {
+                    *cflags = (*cflags & ~CF_COUNT_MASK) |
+                              CF_NO_GOTO_TB | CF_NO_GOTO_PTR | 1;
                     continue;
                 }
                 if ((bp->flags & BP_HEDGEHOG_MARKER) &&
@@ -455,11 +458,18 @@ cpu_tb_exec(CPUState *cpu, TranslationBlock *itb, int *tb_exit)
     uintptr_t ret;
     TranslationBlock *last_tb;
     const void *tb_ptr = itb->tc.ptr;
+    bool marker_attempt = cpu_single_stepping(cpu) ||
+        (tb_cflags(itb) & (CF_COUNT_MASK | CF_NO_GOTO_TB | CF_NO_GOTO_PTR)) ==
+        (CF_NO_GOTO_TB | CF_NO_GOTO_PTR | 1);
 
     if (qemu_loglevel_mask(CPU_LOG_TB_CPU | CPU_LOG_EXEC)) {
         log_cpu_exec(log_pc(cpu, itb), cpu, itb);
     }
 
+    if (marker_attempt) {
+        hedgehog_exec_hook_begin_instruction_marker_attempt(cpu,
+                                                           log_pc(cpu, itb));
+    }
     qemu_thread_jit_execute();
     ret = tcg_qemu_tb_exec(cpu_env(cpu), tb_ptr);
     cpu->neg.can_do_io = true;
@@ -474,6 +484,10 @@ cpu_tb_exec(CPUState *cpu, TranslationBlock *itb, int *tb_exit)
      */
     last_tb = tcg_splitwx_to_rw((void *)(ret & ~TB_EXIT_MASK));
     *tb_exit = ret & TB_EXIT_MASK;
+    if (marker_attempt) {
+        hedgehog_exec_hook_end_instruction_marker_attempt(
+            cpu, *tb_exit <= TB_EXIT_IDX1);
+    }
 
     trace_exec_tb_exit(last_tb, *tb_exit);
 
@@ -536,6 +550,7 @@ static void cpu_exec_exit(CPUState *cpu)
 
 static void cpu_exec_longjmp_cleanup(CPUState *cpu)
 {
+    hedgehog_exec_hook_end_instruction_marker_attempt(cpu, true);
     /* Non-buggy compilers preserve this; assert the correct value. */
     g_assert(cpu == current_cpu);
 
@@ -733,6 +748,8 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *excp)
         return true;
     }
 
+    hedgehog_exec_hook_clear_instruction_marker_resume(cpu);
+
 #if defined(CONFIG_USER_ONLY)
     /*
      * If user mode only, we simulate a fake exception which will be
@@ -859,6 +876,7 @@ static inline bool cpu_handle_interrupt(CPUState *cpu,
 
             if (cpu_test_interrupt(cpu, CPU_INTERRUPT_RESET)) {
                 replay_interrupt();
+                hedgehog_exec_hook_clear_instruction_marker_resume(cpu);
                 tcg_ops->cpu_exec_reset(cpu);
                 bql_unlock();
                 return true;
@@ -876,6 +894,7 @@ static inline bool cpu_handle_interrupt(CPUState *cpu,
              * and via longjmp via cpu_loop_exit.
              */
             if (tcg_ops->cpu_exec_interrupt(cpu, interrupt_request)) {
+                hedgehog_exec_hook_clear_instruction_marker_resume(cpu);
                 if (!tcg_ops->need_replay_interrupt ||
                     tcg_ops->need_replay_interrupt(interrupt_request)) {
                     replay_interrupt();

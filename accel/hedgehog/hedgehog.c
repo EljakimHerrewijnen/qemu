@@ -13,12 +13,17 @@
 #include "qemu/option.h"
 #include "qemu/module.h"
 #include "qemu/rcu.h"
+#include "qemu/seqlock.h"
 #include "system/replay.h"
 #include "qemu/target-info.h"
 #include "qemu/target-info-qom.h"
 #include "qemu/timer.h"
 #include "qom/object.h"
 #include "qapi/error.h"
+#include "qobject/qjson.h"
+#include "qobject/qdict.h"
+#include "qobject/qlist.h"
+#include "qobject/qstring.h"
 #include "chardev/char.h"
 #include "hw/core/boards.h"
 #include "hw/core/qdev.h"
@@ -29,6 +34,8 @@
 #include "accel/tcg/cpu-loop.h"
 #include "exec/cpu-common.h"
 #include "exec/cpu-interrupt.h"
+#include "exec/gdbstub.h"
+#include "exec/icount.h"
 #include "exec/target_page.h"
 #include "exec/watchpoint.h"
 #include "system/cpus.h"
@@ -42,6 +49,8 @@
 #include "system/hedgehog-backend.h"
 #include "tcg/startup.h"
 #include "accel/tcg/internal-common.h"
+#include "accel/tcg/tcg-accel-ops-icount.h"
+#include "system/cpu-timers-internal.h"
 #include "system/memory-internal.h"
 #include "hedgehog-mmio-device.h"
 #include "hedgehog-internal.h"
@@ -57,12 +66,28 @@ typedef struct HedgehogInitState {
     unsigned standalone_active_runs;
     GThread *standalone_dispatcher;
     bool standalone_dispatcher_stop;
+    unsigned requested_cpu_count;
+    bool standalone_cpu_group;
     char *machine_type;
 } HedgehogInitState;
 
 static GMutex hedgehog_init_lock;
 static GMutex hedgehog_direct_run_lock;
 static HedgehogInitState hedgehog_init_state;
+
+/* QEMU's instruction counter and virtual timer lists are process global. */
+static struct {
+    bool configured;
+    bool claimed;
+    bool run_active;
+    GThread *run_thread;
+    uint64_t domain_id;
+    uint64_t epoch;
+    unsigned shift;
+    int64_t external_instructions;
+    int64_t idle_ns;
+    HedgehogBackend *owner;
+} hedgehog_clock;
 
 typedef struct HedgehogChardev {
     char *id;
@@ -155,8 +180,49 @@ static void hedgehog_backend_free_system_call_pending(void *opaque)
     g_free(opaque);
 }
 
+/*
+ * Pending correlation links are owned here, so restore can stage every
+ * allocation with g_try_new before committing any live core.
+ */
+static HedgehogSystemCallPending *hedgehog_backend_pop_system_call_pending(
+    GQueue *queue)
+{
+    GList *link = g_queue_pop_head_link(queue);
+    HedgehogSystemCallPending *pending;
+
+    if (!link) {
+        return NULL;
+    }
+    pending = link->data;
+    g_free(link);
+    return pending;
+}
+
+static void hedgehog_backend_clear_system_call_pending(GQueue *queue)
+{
+    HedgehogSystemCallPending *pending;
+
+    while ((pending = hedgehog_backend_pop_system_call_pending(queue))) {
+        hedgehog_backend_free_system_call_pending(pending);
+    }
+}
+
 struct HedgehogBackend {
     CPUState *cpu;
+    /*
+     * Every CPU has a backend view; only the root owns maps and the clock.
+     * These views are not separate QEMU machines or process-clock owners.
+     */
+    HedgehogBackend *group_root;
+    GPtrArray *group_cpus;
+    HedgehogBackend *active_cpu;
+    GThread *active_thread;
+    unsigned cpu_index;
+    bool cpu_power_requested;
+    bool cpu_power_on;
+    bool cpu_power_reset;
+    uint64_t instruction_count;
+    int64_t run_instruction_start;
     AddressSpace *active_as;
     bool board_backed;
     bool owns_cpu;
@@ -190,6 +256,7 @@ struct HedgehogBackend {
     unsigned arm64_reset_el;
     bool arm64_reset_secure;
     bool execution_started;
+    GThread *direct_run_thread;
     bool stop_requested;
     bool invalid_mem_seen;
     HedgehogInvalidMemInfo invalid_mem_info;
@@ -206,12 +273,376 @@ struct HedgehogBackend {
     bool dirty_ram_tracking;
 };
 
+static HedgehogBackend *hedgehog_backend_group_root(HedgehogBackend *uc)
+{
+    return uc && uc->group_root ? uc->group_root : uc;
+}
+
+unsigned hedgehog_backend_cpu_count(HedgehogBackend *uc)
+{
+    HedgehogBackend *root = hedgehog_backend_group_root(uc);
+
+    return root ? (root->group_cpus ? root->group_cpus->len : 1) : 0;
+}
+
+HedgehogBackend *hedgehog_backend_cpu_view(HedgehogBackend *uc, unsigned index)
+{
+    HedgehogBackend *root = hedgehog_backend_group_root(uc);
+
+    if (!root || index >= hedgehog_backend_cpu_count(root)) {
+        return NULL;
+    }
+    return root->group_cpus ? g_ptr_array_index(root->group_cpus, index) : root;
+}
+
+int hedgehog_backend_current_cpu_index(HedgehogBackend *uc)
+{
+    HedgehogBackend *root = hedgehog_backend_group_root(uc);
+    HedgehogBackend *active;
+
+    if (!root) {
+        return -1;
+    }
+    active = qatomic_read(&root->active_cpu);
+    if (!active ||
+        qatomic_read(&active->direct_run_thread) != g_thread_self() ||
+        current_cpu != active->cpu) {
+        return -1;
+    }
+    return active->cpu_index;
+}
+
+static bool hedgehog_backend_group_stopped(HedgehogBackend *uc)
+{
+    unsigned i;
+
+    for (i = 0; i < hedgehog_backend_cpu_count(uc); i++) {
+        CPUState *cpu = hedgehog_backend_cpu_view(uc, i)->cpu;
+
+        if (qatomic_read(&cpu->running) ||
+            hedgehog_exec_hook_direct_run_active(cpu) ||
+            hedgehog_exec_hook_cpu_work_active(cpu)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Queued maintenance can still be finishing after direct execution stops. */
+static bool hedgehog_backend_group_execution_stopped(HedgehogBackend *uc)
+{
+    unsigned i;
+
+    for (i = 0; i < hedgehog_backend_cpu_count(uc); i++) {
+        CPUState *cpu = hedgehog_backend_cpu_view(uc, i)->cpu;
+
+        if (qatomic_read(&cpu->running) ||
+            hedgehog_exec_hook_direct_run_active(cpu)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/*
+ * The host caller lease includes queued callbacks before/after execution.
+ * It is separate from the native direct-run and clock ownership lifetimes.
+ */
+typedef struct HedgehogGroupRunLease {
+    HedgehogBackend *cpu;
+} HedgehogGroupRunLease;
+
+static void hedgehog_backend_release_group_run_lease(
+    HedgehogGroupRunLease *lease)
+{
+    HedgehogBackend *root;
+
+    if (!lease->cpu) {
+        return;
+    }
+    BQL_LOCK_GUARD();
+    root = hedgehog_backend_group_root(lease->cpu);
+    g_assert(qatomic_read(&root->active_cpu) == lease->cpu);
+    g_assert(qatomic_read(&root->active_thread) == g_thread_self());
+    qatomic_set(&root->active_cpu, NULL);
+    qatomic_set(&root->active_thread, NULL);
+}
+
+G_DEFINE_AUTO_CLEANUP_CLEAR_FUNC(HedgehogGroupRunLease,
+                               hedgehog_backend_release_group_run_lease)
+
+static bool hedgehog_backend_group_execution_started(HedgehogBackend *uc)
+{
+    unsigned index;
+
+    for (index = 0; index < hedgehog_backend_cpu_count(uc); index++) {
+        if (hedgehog_backend_cpu_view(uc, index)->execution_started) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void hedgehog_backend_clear_instruction_markers_locked(
     HedgehogBackend *uc);
 static void hedgehog_backend_clear_write_watchpoint_locked(
     HedgehogBackend *uc);
 static bool hedgehog_backend_instruction_marker_filtered_out(
     HedgehogBackend *uc, CPUState *cpu, vaddr pc, void *opaque);
+
+bool hedgehog_backend_configure_deterministic_clock(
+    uint64_t domain_id, uint64_t epoch, unsigned shift, Error **errp)
+{
+    static QemuOptsList options = {
+        .name = "hedgehog-icount",
+        .head = QTAILQ_HEAD_INITIALIZER(options.head),
+        .desc = {
+            { .name = "shift", .type = QEMU_OPT_STRING },
+            { .name = "sleep", .type = QEMU_OPT_BOOL },
+            { .name = "align", .type = QEMU_OPT_BOOL },
+            { }
+        },
+    };
+    QemuOpts *opts;
+    g_autofree char *shift_string = g_strdup_printf("%u", shift);
+    bool ok;
+
+    g_mutex_lock(&hedgehog_init_lock);
+    if (!domain_id || !epoch || shift > 10 || hedgehog_clock.configured ||
+        hedgehog_init_state.runtime_initialized || icount_enabled()) {
+        error_setg(errp, "deterministic clock requires a unique nonzero domain "
+                   "and epoch, shift 0..10, before QEMU initialization");
+        g_mutex_unlock(&hedgehog_init_lock);
+        return false;
+    }
+    opts = qemu_opts_create(&options, NULL, false, &error_abort);
+    qemu_opt_set(opts, "shift", shift_string, &error_abort);
+    qemu_opt_set_bool(opts, "sleep", false, &error_abort);
+    qemu_opt_set_bool(opts, "align", false, &error_abort);
+    ok = icount_configure(opts, errp);
+    qemu_opts_del(opts);
+    if (ok) {
+        hedgehog_clock.configured = true;
+        hedgehog_clock.domain_id = domain_id;
+        hedgehog_clock.epoch = epoch;
+        hedgehog_clock.shift = shift;
+    }
+    g_mutex_unlock(&hedgehog_init_lock);
+    return ok;
+}
+
+/* Caller holds BQL. Observation is also legal at the owner's I/O boundary. */
+static bool hedgehog_clock_require_owner(HedgehogBackend *uc, bool stopped,
+                                         Error **errp)
+{
+    HedgehogBackend *root = hedgehog_backend_group_root(uc);
+    HedgehogBackend *active = root ? qatomic_read(&root->active_cpu) : NULL;
+
+    if (!uc || !uc->cpu || !hedgehog_clock.configured ||
+        hedgehog_clock.owner != root || uc->board_backed) {
+        error_setg(errp, "backend does not own the deterministic clock domain");
+        return false;
+    }
+    if (stopped && !hedgehog_backend_group_stopped(root)) {
+        error_setg(errp,
+                   "deterministic clock operation has admitted scheduler work");
+        return false;
+    }
+    if (hedgehog_clock.run_active &&
+        (stopped || hedgehog_clock.run_thread != g_thread_self() ||
+         (active && qatomic_read(&active->cpu->running) &&
+          !active->cpu->neg.can_do_io))) {
+        error_setg(errp, "deterministic clock operation requires a stopped "
+                   "owner or an observational I/O boundary");
+        return false;
+    }
+    return true;
+}
+
+bool hedgehog_backend_deterministic_clock_state(
+    HedgehogBackend *uc, HedgehogDeterministicClockState *state,
+    Error **errp)
+{
+    BQL_LOCK_GUARD();
+
+    if (!state || !hedgehog_clock_require_owner(uc, false, errp)) {
+        return false;
+    }
+    *state = (HedgehogDeterministicClockState) {
+        .version = HEDGEHOG_DETERMINISTIC_CLOCK_VERSION,
+        .size = sizeof(*state),
+        .domain_id = hedgehog_clock.domain_id,
+        .epoch = hedgehog_clock.epoch,
+        .shift = hedgehog_clock.shift,
+        .mode = ICOUNT_PRECISE,
+        .instruction_count = icount_get_raw(),
+        .external_instructions = hedgehog_clock.external_instructions,
+        .idle_ns = hedgehog_clock.idle_ns,
+        .bias_ns = qatomic_read(&timers_state.qemu_icount_bias),
+    };
+    state->clock_ns = icount_get();
+    return true;
+}
+
+static bool hedgehog_clock_validate_state(
+    HedgehogBackend *uc, const HedgehogDeterministicClockState *state,
+    Error **errp)
+{
+    int64_t bias, now;
+
+    if (!hedgehog_clock_require_owner(uc, true, errp)) {
+        return false;
+    }
+    if (!state || state->version != HEDGEHOG_DETERMINISTIC_CLOCK_VERSION ||
+        state->size != sizeof(*state) || state->mode != ICOUNT_PRECISE ||
+        state->domain_id != hedgehog_clock.domain_id ||
+        state->epoch != hedgehog_clock.epoch ||
+        state->shift != hedgehog_clock.shift ||
+        state->instruction_count < 0 || state->external_instructions < 0 ||
+        state->idle_ns < 0 || state->bias_ns < 0 || state->clock_ns < 0 ||
+        state->instruction_count > (INT64_MAX >> state->shift) ||
+        state->external_instructions > (INT64_MAX >> state->shift) ||
+        __builtin_add_overflow(state->external_instructions << state->shift,
+                               state->idle_ns, &bias) ||
+        bias != state->bias_ns ||
+        __builtin_add_overflow(state->instruction_count << state->shift,
+                               bias, &now) || now != state->clock_ns) {
+        error_setg(errp,
+                   "incompatible or inconsistent deterministic clock state");
+        return false;
+    }
+    return true;
+}
+
+bool hedgehog_backend_validate_deterministic_clock(
+    HedgehogBackend *uc, const HedgehogDeterministicClockState *state,
+    Error **errp)
+{
+    BQL_LOCK_GUARD();
+    return hedgehog_clock_validate_state(uc, state, errp);
+}
+
+/* Restore does not dispatch callbacks or timers. */
+bool hedgehog_backend_restore_deterministic_clock(
+    HedgehogBackend *uc, const HedgehogDeterministicClockState *state,
+    Error **errp)
+{
+    BQL_LOCK_GUARD();
+    if (!hedgehog_clock_validate_state(uc, state, errp)) {
+        return false;
+    }
+    hedgehog_exec_hook_clear_instruction_marker_resume(uc->cpu);
+    seqlock_write_lock(&timers_state.vm_clock_seqlock,
+                       &timers_state.vm_clock_lock);
+    qatomic_set(&timers_state.qemu_icount, state->instruction_count);
+    qatomic_set(&timers_state.qemu_icount_bias, state->bias_ns);
+    seqlock_write_unlock(&timers_state.vm_clock_seqlock,
+                         &timers_state.vm_clock_lock);
+    hedgehog_clock.external_instructions = state->external_instructions;
+    hedgehog_clock.idle_ns = state->idle_ns;
+    return true;
+}
+
+static void hedgehog_clock_run_due_timers(void)
+{
+    qemu_clock_enable(QEMU_CLOCK_VIRTUAL, true);
+    qemu_clock_run_timers(QEMU_CLOCK_VIRTUAL);
+    qemu_clock_enable(QEMU_CLOCK_VIRTUAL, false);
+}
+
+bool hedgehog_backend_advance_external_clock(
+    HedgehogBackend *uc, uint64_t instructions, Error **errp)
+{
+    int64_t delta, now, external, bias;
+    BQL_LOCK_GUARD();
+
+    if (!hedgehog_clock_require_owner(uc, true, errp)) {
+        return false;
+    }
+    if (instructions > (INT64_MAX >> hedgehog_clock.shift) ||
+        __builtin_add_overflow(hedgehog_clock.external_instructions,
+                               instructions, &external)) {
+        error_setg(errp, "external instruction count overflows the clock");
+        return false;
+    }
+    delta = instructions << hedgehog_clock.shift;
+    if (__builtin_add_overflow(icount_get(), delta, &now) ||
+        __builtin_add_overflow(timers_state.qemu_icount_bias, delta, &bias)) {
+        error_setg(errp, "external work overflows deterministic time");
+        return false;
+    }
+    seqlock_write_lock(&timers_state.vm_clock_seqlock,
+                       &timers_state.vm_clock_lock);
+    qatomic_set(&timers_state.qemu_icount_bias, bias);
+    seqlock_write_unlock(&timers_state.vm_clock_seqlock,
+                         &timers_state.vm_clock_lock);
+    hedgehog_clock.external_instructions = external;
+    hedgehog_clock_run_due_timers();
+    return true;
+}
+
+bool hedgehog_backend_advance_idle_clock(
+    HedgehogBackend *uc, int64_t external_deadline_ns, bool *advanced,
+    Error **errp)
+{
+    int64_t now, delta, external_delta, bias, idle;
+    BQL_LOCK_GUARD();
+
+    if (!advanced || !hedgehog_clock_require_owner(uc, true, errp)) {
+        return false;
+    }
+    if (external_deadline_ns < -1) {
+        error_setg(errp, "invalid external idle deadline");
+        return false;
+    }
+    if (hedgehog_backend_cpu_count(uc) > 1) {
+        const HedgehogArchOps *ops = hedgehog_arch_ops();
+        unsigned index;
+
+        for (index = 0; index < hedgehog_backend_cpu_count(uc); index++) {
+            HedgehogBackend *core = hedgehog_backend_cpu_view(uc, index);
+
+            if (core->cpu_power_requested || core->cpu_reset_requested ||
+                core->host_timer_pending ||
+                !g_queue_is_empty(&core->cpu_output_events) ||
+                !g_queue_is_empty(&core->cpu_wait_events) ||
+                !g_queue_is_empty(&core->system_call_events) ||
+                (ops && ops->cpu_powered_on && ops->cpu_powered_on(core->cpu) &&
+                 (!core->cpu->halted || cpu_has_work(core->cpu)))) {
+                error_setg(errp, "idle advance requires every CPU powered off "
+                           "or waiting without pending work/events");
+                return false;
+            }
+        }
+    }
+    *advanced = false;
+    now = icount_get();
+    qemu_clock_enable(QEMU_CLOCK_VIRTUAL, true);
+    delta = qemu_clock_deadline_ns_all(QEMU_CLOCK_VIRTUAL,
+                                      QEMU_TIMER_ATTR_ALL);
+    qemu_clock_enable(QEMU_CLOCK_VIRTUAL, false);
+    external_delta = external_deadline_ns < 0 ? -1 :
+        MAX(external_deadline_ns - now, 0);
+    delta = qemu_soonest_timeout(delta, external_delta);
+    if (delta < 0) {
+        return true;
+    }
+    if (__builtin_add_overflow(now, delta, &now) ||
+        __builtin_add_overflow(timers_state.qemu_icount_bias, delta, &bias) ||
+        __builtin_add_overflow(hedgehog_clock.idle_ns, delta, &idle)) {
+        error_setg(errp, "idle deadline overflows deterministic time");
+        return false;
+    }
+    seqlock_write_lock(&timers_state.vm_clock_seqlock,
+                       &timers_state.vm_clock_lock);
+    qatomic_set(&timers_state.qemu_icount_bias, bias);
+    seqlock_write_unlock(&timers_state.vm_clock_seqlock,
+                         &timers_state.vm_clock_lock);
+    hedgehog_clock.idle_ns = idle;
+    hedgehog_clock_run_due_timers();
+    *advanced = true;
+    return true;
+}
 
 static void hedgehog_backend_capture_virtual_timer(void *opaque)
 {
@@ -229,7 +660,8 @@ bool hedgehog_backend_connect_virtual_timer(HedgehogBackend *uc,
 {
     BQL_LOCK_GUARD();
 
-    if (!uc || uc->board_backed || (callback && uc->execution_started)) {
+    if (!uc || uc->board_backed ||
+        (callback && hedgehog_backend_group_execution_started(uc))) {
         error_setg(errp, "Virtual timer connection requires a fresh standalone backend");
         return false;
     }
@@ -294,7 +726,8 @@ bool hedgehog_backend_connect_cpu_output(HedgehogBackend *uc, unsigned index,
     int outputs = 0;
     BQL_LOCK_GUARD();
 
-    if (!uc || uc->board_backed || (callback && uc->execution_started)) {
+    if (!uc || uc->board_backed ||
+        (callback && hedgehog_backend_group_execution_started(uc))) {
         error_setg(errp, "CPU output connection requires a fresh standalone backend");
         return false;
     }
@@ -358,8 +791,7 @@ static void hedgehog_backend_dispatch_cpu_outputs(HedgehogBackend *uc)
 static void hedgehog_backend_clear_system_call_events_locked(HedgehogBackend *uc)
 {
     g_queue_clear_full(&uc->system_call_events, g_free);
-    g_queue_clear_full(&uc->system_call_pending,
-                       hedgehog_backend_free_system_call_pending);
+    hedgehog_backend_clear_system_call_pending(&uc->system_call_pending);
 }
 
 bool hedgehog_backend_connect_system_call_observer(
@@ -368,7 +800,8 @@ bool hedgehog_backend_connect_system_call_observer(
 {
     BQL_LOCK_GUARD();
 
-    if (!uc || uc->board_backed || (callback && uc->execution_started)) {
+    if (!uc || uc->board_backed ||
+        (callback && hedgehog_backend_group_execution_started(uc))) {
         error_setg(errp,
                    "System-call observation requires a fresh standalone backend");
         return false;
@@ -390,7 +823,9 @@ static void hedgehog_backend_queue_system_call_event_locked(
     if (g_queue_get_length(&uc->system_call_events) >=
         HEDGEHOG_SYSTEM_CALL_OBSERVER_QUEUE_LIMIT) {
         g_free(g_queue_pop_head(&uc->system_call_events));
-        uc->system_call_observer_dropped_events++;
+        if (uc->system_call_observer_dropped_events != UINT64_MAX) {
+            uc->system_call_observer_dropped_events++;
+        }
     }
     *copy = *event;
     g_queue_push_tail(&uc->system_call_events, copy);
@@ -414,6 +849,11 @@ void hedgehog_backend_report_system_call_request(
     if (!uc->system_call_observer) {
         return;
     }
+    /* UINT64_MAX is an explicit terminal sentinel, never a reused ID. */
+    if (uc->system_call_observer_sequence >= UINT64_MAX - 1) {
+        uc->system_call_observer_sequence = UINT64_MAX;
+        return;
+    }
     event.sequence = ++uc->system_call_observer_sequence;
     event.pc = pc;
     event.return_pc = pc + 4;
@@ -429,10 +869,14 @@ void hedgehog_backend_report_system_call_request(
     if (g_queue_get_length(&uc->system_call_pending) >=
         HEDGEHOG_SYSTEM_CALL_OBSERVER_QUEUE_LIMIT) {
         hedgehog_backend_free_system_call_pending(
-            g_queue_pop_head(&uc->system_call_pending));
-        uc->system_call_observer_dropped_pending++;
+            hedgehog_backend_pop_system_call_pending(&uc->system_call_pending));
+        if (uc->system_call_observer_dropped_pending != UINT64_MAX) {
+            uc->system_call_observer_dropped_pending++;
+        }
     }
-    g_queue_push_tail(&uc->system_call_pending, pending);
+    GList *pending_link = g_new0(GList, 1);
+    pending_link->data = pending;
+    g_queue_push_tail_link(&uc->system_call_pending, pending_link);
     hedgehog_backend_queue_system_call_event_locked(uc, &event);
 }
 
@@ -482,13 +926,16 @@ void hedgehog_backend_report_system_call_complete(
         if (candidate->routed && candidate->request.return_pc == return_pc &&
             candidate->request.target_el == exception_el) {
             pending = candidate;
-            g_queue_delete_link(&uc->system_call_pending, link);
+            g_queue_unlink(&uc->system_call_pending, link);
+            g_free(link);
             break;
         }
     }
     if (!pending) {
-        /* Keep a truthful request-only row for host-handled, non-returning,
-         * evicted, and ERET-from-the-wrong-EL calls. */
+        /*
+         * Keep a truthful request-only row for host-handled, non-returning,
+         * evicted, and ERET-from-the-wrong-EL calls.
+         */
         return;
     }
     event = pending->request;
@@ -497,6 +944,388 @@ void hedgehog_backend_report_system_call_complete(
     event.return_el = return_el;
     event.phase = HEDGEHOG_SYSTEM_CALL_EVENT_COMPLETE;
     hedgehog_backend_queue_system_call_event_locked(uc, &event);
+}
+
+/* Observer state never executes, drains events, or changes architecture. */
+static bool hedgehog_observer_state_admit(HedgehogBackend *uc, bool strict,
+                                         BQLLockAuto **acquired, Error **errp)
+{
+    HedgehogBackend *root, *active;
+    bool owner;
+    unsigned i;
+
+    if (!uc || !uc->cpu || uc->board_backed) {
+        error_setg(errp, "observer state requires a standalone CPU group");
+        return false;
+    }
+    root = hedgehog_backend_group_root(uc);
+    active = qatomic_read(&root->active_cpu);
+    if (active && qatomic_read(&root->active_thread) != g_thread_self()) {
+        error_setg(errp, "observer state rejects a foreign direct runner");
+        return false;
+    }
+    if (!bql_locked()) {
+        /*
+         * Host observers run outside BQL. A verified direct-run owner may
+         * wait for native bookkeeping to release it without losing its
+         * group lease. The same verified caller also owns queued callbacks
+         * at the stopped prefix/suffix boundary, outside native execution.
+         * Merely observing a stopped group is not ownership. Strict
+         * checkpoints and unowned callers remain nonblocking.
+         */
+        owner = !strict && active &&
+            qatomic_read(&root->active_thread) == g_thread_self() &&
+            ((hedgehog_exec_hook_direct_run_active(active->cpu) &&
+              qatomic_read(&active->direct_run_thread) == g_thread_self() &&
+              (!qatomic_read(&active->cpu->running) ||
+               active->cpu->neg.can_do_io)) ||
+             hedgehog_backend_group_execution_stopped(root));
+        if (owner) {
+            bql_lock();
+        } else if (!bql_trylock()) {
+            error_setg(errp,
+                       "observer state requires uncontended BQL ownership");
+            return false;
+        }
+        *acquired = (BQLLockAuto *)(uintptr_t)1;
+    }
+    active = qatomic_read(&root->active_cpu);
+    if (!strict && active &&
+        qatomic_read(&root->active_thread) == g_thread_self() &&
+        hedgehog_backend_group_execution_stopped(root)) {
+        /*
+         * The caller lease excludes another direct runner, but does not
+         * exclude queued maintenance on a parked CPU. Safe work drops BQL
+         * while running and takes it again before clearing its active flag.
+         * Wait with BQL released rather than draining or rejecting that work.
+         * Never do this from an executing CPU's I/O callback: exclusive work
+         * may itself be waiting for that CPU to finish execution.
+         */
+        for (i = 0; i < hedgehog_backend_cpu_count(root);) {
+            CPUState *cpu = hedgehog_backend_cpu_view(root, i)->cpu;
+
+            if (hedgehog_exec_hook_cpu_work_active(cpu)) {
+                qemu_cond_wait_bql(cpu->halt_cond);
+                /* Another core may have begun work while BQL was dropped. */
+                i = 0;
+            } else {
+                i++;
+            }
+        }
+        active = qatomic_read(&root->active_cpu);
+    }
+    if (strict) {
+        if (active || !hedgehog_backend_group_stopped(root)) {
+            error_setg(errp,
+                       "observer checkpoint requires an inactive stopped group");
+            return false;
+        }
+    } else if (active) {
+        owner = qatomic_read(&root->active_thread) == g_thread_self() &&
+            ((hedgehog_exec_hook_direct_run_active(active->cpu) &&
+              qatomic_read(&active->direct_run_thread) == g_thread_self() &&
+              (!qatomic_read(&active->cpu->running) ||
+               active->cpu->neg.can_do_io)) ||
+             hedgehog_backend_group_stopped(root));
+        if (!owner) {
+            error_setg(errp,
+                       "request status requires a stopped or owner I/O boundary");
+            return false;
+        }
+    } else if (!hedgehog_backend_group_stopped(root)) {
+        error_setg(errp, "request status requires a stopped group");
+        return false;
+    }
+    for (i = 0; i < hedgehog_backend_cpu_count(root); i++) {
+        HedgehogBackend *core = hedgehog_backend_cpu_view(root, i);
+        if (hedgehog_exec_hook_cpu_work_active(core->cpu) ||
+            (strict && (!cpu_work_list_empty(core->cpu) ||
+                        core->cpu_power_requested ||
+                        core->cpu_reset_requested ||
+                        core->host_timer_pending ||
+                        !g_queue_is_empty(&core->cpu_output_events) ||
+                        !g_queue_is_empty(&core->cpu_wait_events) ||
+                        !g_queue_is_empty(&core->system_call_events)))) {
+            error_setg(errp,
+                       "observer checkpoint has queued work, actions or events");
+            return false;
+        }
+    }
+    return true;
+}
+
+bool hedgehog_backend_system_call_observer_state(
+    HedgehogBackend *uc, HedgehogSystemCallObserverState *state,
+    HedgehogSystemCallObserverCore *cores, size_t core_capacity,
+    HedgehogSystemCallPendingRecord *pending, size_t pending_capacity,
+    Error **errp)
+{
+    g_autoptr(BQLLockAuto) acquired = NULL;
+    uint64_t total = 0;
+    unsigned i, count;
+    size_t cursor = 0;
+    GList *link;
+
+    if (!state || !hedgehog_observer_state_admit(uc, true, &acquired, errp)) {
+        if (!state) {
+            error_setg(errp, "observer state header is required");
+        }
+        return false;
+    }
+    count = hedgehog_backend_cpu_count(uc);
+    for (i = 0; i < count; i++) {
+        HedgehogBackend *core = hedgehog_backend_cpu_view(uc, i);
+        if (core->system_call_observer_sequence == UINT64_MAX) {
+            error_setg(errp,
+                       "system-call observer request sequence is exhausted");
+            return false;
+        }
+        total += g_queue_get_length(&core->system_call_pending);
+    }
+    *state = (HedgehogSystemCallObserverState) {
+        .version = 1, .size = sizeof(*state), .cpu_count = count,
+        .pending_count = total,
+    };
+    if (!cores && !pending && !core_capacity && !pending_capacity) {
+        return true;
+    }
+    if (!cores || core_capacity < count || (total && !pending) ||
+        pending_capacity < total) {
+        error_setg(errp,
+                   "observer state output capacity changed or is insufficient");
+        return false;
+    }
+    for (i = 0; i < count; i++) {
+        HedgehogBackend *core = hedgehog_backend_cpu_view(uc, i);
+        cores[i] = (HedgehogSystemCallObserverCore) {
+            .version = 1, .size = sizeof(cores[i]), .cpu_index = i,
+            .observer_enabled = core->system_call_observer != NULL,
+            .observer_sequence = core->system_call_observer_sequence,
+            .dropped_events = core->system_call_observer_dropped_events,
+            .dropped_pending = core->system_call_observer_dropped_pending,
+            .pending_count = g_queue_get_length(&core->system_call_pending),
+        };
+        for (link = core->system_call_pending.head; link; link = link->next) {
+            HedgehogSystemCallPending *item = link->data;
+            pending[cursor++] = (HedgehogSystemCallPendingRecord) {
+                .request = item->request, .routed = item->routed,
+            };
+        }
+    }
+    return true;
+}
+
+/*
+ * Necessary history bounds for the two independent bounded queues. Each
+ * request emits one event; each matching completion removes one pending
+ * request and emits at most one further event. Reset-cleared requests only
+ * make this upper bound looser. Reconnection resets the entire history.
+ */
+static bool hedgehog_observer_history_valid(uint64_t sequence,
+                                            uint64_t dropped_pending,
+                                            uint64_t dropped_events,
+                                            uint32_t pending_count)
+{
+    const uint64_t capacity = HEDGEHOG_SYSTEM_CALL_OBSERVER_MAX_PENDING;
+    uint64_t completed, max_drops, base;
+
+    if (sequence == UINT64_MAX ||
+        dropped_pending > (sequence >= capacity ? sequence - capacity : 0) ||
+        pending_count > sequence - dropped_pending) {
+        return false;
+    }
+    completed = sequence - dropped_pending - pending_count;
+    if (sequence >= capacity) {
+        base = sequence - capacity;
+        /*
+         * Saturate the mathematical event bound, never its intermediate
+         * 2*sequence expression. All representable counters then fit.
+         */
+        max_drops = completed > UINT64_MAX - base ?
+            UINT64_MAX : base + completed;
+    } else {
+        /* Both terms are below the fixed transport capacity. */
+        base = sequence + completed;
+        max_drops = base > capacity ? base - capacity : 0;
+    }
+    return dropped_events <= max_drops;
+}
+
+static bool hedgehog_observer_validate_locked(
+    HedgehogBackend *uc, const HedgehogSystemCallObserverState *state,
+    const HedgehogSystemCallObserverCore *cores, size_t core_count,
+    const HedgehogSystemCallPendingRecord *pending, size_t pending_count,
+    Error **errp)
+{
+    size_t cursor = 0;
+    unsigned i, j;
+
+    if (!state || !cores || state->version != 1 ||
+        state->size != sizeof(*state) || state->reserved ||
+        state->cpu_count != hedgehog_backend_cpu_count(uc) ||
+        core_count != state->cpu_count ||
+        state->pending_count != pending_count ||
+        pending_count > (uint64_t)core_count *
+                        HEDGEHOG_SYSTEM_CALL_OBSERVER_MAX_PENDING ||
+        (pending_count && !pending)) {
+        error_setg(errp, "incompatible observer state topology or framing");
+        return false;
+    }
+    for (i = 0; i < core_count; i++) {
+        const HedgehogSystemCallObserverCore *core = &cores[i];
+        HedgehogBackend *actual = hedgehog_backend_cpu_view(uc, i);
+        uint64_t previous = core->dropped_pending;
+        if (core->version != 1 || core->size != sizeof(*core) ||
+            core->reserved ||
+            core->cpu_index != i || core->observer_enabled > 1 ||
+            core->observer_enabled != (actual->system_call_observer != NULL) ||
+            core->observer_sequence == UINT64_MAX ||
+            !hedgehog_observer_history_valid(core->observer_sequence,
+                core->dropped_pending, core->dropped_events,
+                core->pending_count) ||
+            core->pending_count > HEDGEHOG_SYSTEM_CALL_OBSERVER_MAX_PENDING ||
+            core->pending_count > pending_count - cursor ||
+            (!core->observer_enabled && (core->observer_sequence ||
+                core->dropped_events || core->dropped_pending ||
+                core->pending_count))) {
+            error_setg(errp, "invalid observer core configuration or sequence");
+            return false;
+        }
+        for (j = 0; j < core->pending_count; j++, cursor++) {
+            const HedgehogSystemCallPendingRecord *item = &pending[cursor];
+            const HedgehogSystemCallEvent *event = &item->request;
+            if (item->reserved || item->routed > 1 || !event->sequence ||
+                event->sequence <= previous ||
+                event->sequence > core->observer_sequence ||
+                event->phase != HEDGEHOG_SYSTEM_CALL_EVENT_REQUEST ||
+                event->kind < HEDGEHOG_SYSTEM_CALL_SVC ||
+                event->kind > HEDGEHOG_SYSTEM_CALL_SMC ||
+                event->source_el > 3 ||
+                event->return_el != UINT32_MAX ||
+                event->immediate > UINT16_MAX ||
+                event->return_pc != event->pc + 4 ||
+                (item->routed ? event->target_el > 3 :
+                                event->target_el != UINT32_MAX)) {
+                error_setg(errp, "invalid ordered original observer request");
+                return false;
+            }
+            previous = event->sequence;
+        }
+    }
+    if (cursor != pending_count) {
+        error_setg(errp, "observer pending counts do not consume their packet");
+        return false;
+    }
+    return true;
+}
+
+bool hedgehog_backend_validate_system_call_observer_state(
+    HedgehogBackend *uc, const HedgehogSystemCallObserverState *state,
+    const HedgehogSystemCallObserverCore *cores, size_t core_count,
+    const HedgehogSystemCallPendingRecord *pending, size_t pending_count,
+    Error **errp)
+{
+    g_autoptr(BQLLockAuto) acquired = NULL;
+    return hedgehog_observer_state_admit(uc, true, &acquired, errp) &&
+        hedgehog_observer_validate_locked(uc, state, cores, core_count,
+                                          pending, pending_count, errp);
+}
+
+bool hedgehog_backend_restore_system_call_observer_state(
+    HedgehogBackend *uc, const HedgehogSystemCallObserverState *state,
+    const HedgehogSystemCallObserverCore *cores, size_t core_count,
+    const HedgehogSystemCallPendingRecord *pending, size_t pending_count,
+    Error **errp)
+{
+    g_autoptr(BQLLockAuto) acquired = NULL;
+    GQueue *replacement;
+    size_t cursor = 0;
+    unsigned i, j;
+
+    if (!hedgehog_observer_state_admit(uc, true, &acquired, errp) ||
+        !hedgehog_observer_validate_locked(uc, state, cores, core_count,
+                                           pending, pending_count, errp)) {
+        return false;
+    }
+    replacement = g_try_new0(GQueue, core_count);
+    if (!replacement) {
+        error_setg(errp, "observer state staging allocation failed");
+        return false;
+    }
+    for (i = 0; i < core_count; i++) {
+        for (j = 0; j < cores[i].pending_count; j++, cursor++) {
+            HedgehogSystemCallPending *item =
+                g_try_new0(HedgehogSystemCallPending, 1);
+            GList *node = g_try_new0(GList, 1);
+            if (!item || !node) {
+                g_free(item);
+                g_free(node);
+                for (unsigned k = 0; k <= i; k++) {
+                    hedgehog_backend_clear_system_call_pending(&replacement[k]);
+                }
+                g_free(replacement);
+                error_setg(errp, "observer request staging allocation failed");
+                return false;
+            }
+            item->request = pending[cursor].request;
+            item->routed = pending[cursor].routed;
+            node->data = item;
+            g_queue_push_tail_link(&replacement[i], node);
+        }
+    }
+    for (i = 0; i < core_count; i++) {
+        HedgehogBackend *core = hedgehog_backend_cpu_view(uc, i);
+        GQueue previous = core->system_call_pending;
+        core->system_call_pending = replacement[i];
+        replacement[i] = previous;
+        core->system_call_observer_sequence = cores[i].observer_sequence;
+        core->system_call_observer_dropped_events = cores[i].dropped_events;
+        core->system_call_observer_dropped_pending = cores[i].dropped_pending;
+    }
+    for (i = 0; i < core_count; i++) {
+        hedgehog_backend_clear_system_call_pending(&replacement[i]);
+    }
+    g_free(replacement);
+    return true;
+}
+
+bool hedgehog_backend_system_call_request_status(
+    HedgehogBackend *uc, uint64_t sequence,
+    HedgehogSystemCallRequestStatus *state, size_t state_size, Error **errp)
+{
+    g_autoptr(BQLLockAuto) acquired = NULL;
+    GList *link;
+
+    if (!state || state_size != sizeof(*state) || !sequence ||
+        !hedgehog_observer_state_admit(uc, false, &acquired, errp)) {
+        if (!state || state_size != sizeof(*state) || !sequence) {
+            error_setg(errp,
+                       "request status needs a compatible packet and nonzero ID");
+        }
+        return false;
+    }
+    if (uc->system_call_observer_sequence == UINT64_MAX) {
+        error_setg(errp, "system-call observer request sequence is exhausted");
+        return false;
+    }
+    *state = (HedgehogSystemCallRequestStatus) {
+        .version = 1, .size = sizeof(*state), .cpu_index = uc->cpu_index,
+        .observer_enabled = uc->system_call_observer != NULL,
+        .sequence = sequence,
+        .observer_sequence = uc->system_call_observer_sequence,
+        .dropped_events = uc->system_call_observer_dropped_events,
+        .dropped_pending = uc->system_call_observer_dropped_pending,
+    };
+    for (link = uc->system_call_pending.head; link; link = link->next) {
+        HedgehogSystemCallPending *item = link->data;
+        if (item->request.sequence == sequence) {
+            state->present = 1;
+            state->pending.request = item->request;
+            state->pending.routed = item->routed;
+            break;
+        }
+    }
+    return true;
 }
 
 static void hedgehog_backend_dispatch_system_call_events(HedgehogBackend *uc)
@@ -534,7 +1363,8 @@ bool hedgehog_backend_connect_cpu_wait_observer(
 {
     BQL_LOCK_GUARD();
 
-    if (!uc || uc->board_backed || (callback && uc->execution_started)) {
+    if (!uc || uc->board_backed ||
+        (callback && hedgehog_backend_group_execution_started(uc))) {
         error_setg(errp,
                    "CPU-wait observation requires a fresh standalone backend");
         return false;
@@ -604,7 +1434,8 @@ bool hedgehog_backend_connect_cpu_reset_observer(
 {
     BQL_LOCK_GUARD();
 
-    if (!uc || uc->board_backed || (callback && uc->execution_started)) {
+    if (!uc || uc->board_backed ||
+        (callback && hedgehog_backend_group_execution_started(uc))) {
         error_setg(errp,
                    "CPU-reset observation requires a fresh standalone backend");
         return false;
@@ -686,25 +1517,49 @@ static gpointer hedgehog_standalone_dispatch_events(gpointer unused)
     return NULL;
 }
 
-static void hedgehog_backend_begin_direct_run(HedgehogBackend *uc)
+static bool hedgehog_backend_begin_direct_run(HedgehogBackend *uc)
 {
     if (uc->board_backed) {
-        return;
+        return true;
     }
     /* Wake an explicit blocking event poll before taking loop ownership. */
     qemu_notify_event();
     g_mutex_lock(&hedgehog_direct_run_lock);
     bql_lock();
+    /*
+     * A scheduler may already have admitted exclusive CPU work and dropped
+     * BQL. Wait for that ownership before claiming direct execution.
+     */
+    while (hedgehog_exec_hook_cpu_work_active(uc->cpu) &&
+           !qatomic_read(&uc->stop_requested)) {
+        qemu_cond_wait_bql(uc->cpu->halt_cond);
+    }
+    if (qatomic_read(&uc->stop_requested)) {
+        if (hedgehog_clock.owner == hedgehog_backend_group_root(uc)) {
+            hedgehog_clock.run_active = false;
+            hedgehog_clock.run_thread = NULL;
+        }
+        bql_unlock();
+        g_mutex_unlock(&hedgehog_direct_run_lock);
+        return false;
+    }
+    qatomic_set(&uc->direct_run_thread, g_thread_self());
+    if (hedgehog_clock.configured) {
+        uc->run_instruction_start = icount_get_raw();
+    }
+    hedgehog_exec_hook_set_direct_run(uc->cpu, true);
     if (hedgehog_init_state.standalone_active_runs++ == 0) {
         cpu_enable_ticks();
         qemu_clock_enable(QEMU_CLOCK_VIRTUAL, true);
-        hedgehog_init_state.standalone_dispatcher_stop = false;
-        hedgehog_init_state.standalone_dispatcher = g_thread_new(
-            "hedgehog-events", hedgehog_standalone_dispatch_events, NULL);
+        if (!hedgehog_clock.configured) {
+            hedgehog_init_state.standalone_dispatcher_stop = false;
+            hedgehog_init_state.standalone_dispatcher = g_thread_new(
+                "hedgehog-events", hedgehog_standalone_dispatch_events, NULL);
+        }
     }
-    hedgehog_exec_hook_set_direct_run(uc->cpu, true);
     bql_unlock();
     g_mutex_unlock(&hedgehog_direct_run_lock);
+    return true;
 }
 
 static void hedgehog_backend_end_direct_run(HedgehogBackend *uc)
@@ -716,12 +1571,22 @@ static void hedgehog_backend_end_direct_run(HedgehogBackend *uc)
     }
     g_mutex_lock(&hedgehog_direct_run_lock);
     bql_lock();
+    if (hedgehog_clock.configured) {
+        uc->instruction_count += icount_get_raw() - uc->run_instruction_start;
+    }
     hedgehog_exec_hook_set_direct_run(uc->cpu, false);
+    qatomic_set(&uc->direct_run_thread, NULL);
     g_assert(hedgehog_init_state.standalone_active_runs > 0);
     if (--hedgehog_init_state.standalone_active_runs == 0) {
         dispatcher = hedgehog_init_state.standalone_dispatcher;
         hedgehog_init_state.standalone_dispatcher_stop = true;
         qemu_notify_event();
+        if (hedgehog_clock.configured) {
+            cpu_disable_ticks();
+            qemu_clock_enable(QEMU_CLOCK_VIRTUAL, false);
+            hedgehog_clock.run_active = false;
+            hedgehog_clock.run_thread = NULL;
+        }
     }
     bql_unlock();
     /* Never join while holding BQL: the dispatcher needs it to exit. */
@@ -738,6 +1603,20 @@ static void hedgehog_backend_end_direct_run(HedgehogBackend *uc)
 
 int64_t hedgehog_backend_virtual_clock_ns(void)
 {
+    BQL_LOCK_GUARD();
+
+    if (hedgehog_clock.run_active &&
+        hedgehog_clock.run_thread != g_thread_self()) {
+        return -1;
+    }
+    if (hedgehog_clock.configured && current_cpu &&
+        qatomic_read(&current_cpu->running) && !current_cpu->neg.can_do_io) {
+        /*
+         * This older ABI has no Error parameter; never enter icount's fatal
+         * unsafe-read path from an unsupported callback context.
+         */
+        return -1;
+    }
     return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 }
 
@@ -1124,6 +2003,18 @@ static MachineClass *hedgehog_backend_find_machine_class(const char *name)
     return NULL;
 }
 
+static void hedgehog_backend_set_cpu_topology(MachineState *machine,
+                                               unsigned count)
+{
+    machine->smp.cpus = count;
+    machine->smp.max_cpus = count;
+    machine->smp.sockets = 1;
+    machine->smp.dies = 1;
+    machine->smp.clusters = 1;
+    machine->smp.cores = count;
+    machine->smp.threads = 1;
+}
+
 static bool hedgehog_backend_create_machine(const char *machine_type,
                                             Error **errp)
 {
@@ -1167,6 +2058,10 @@ static bool hedgehog_backend_create_machine(const char *machine_type,
 
     current_machine =
         MACHINE(object_new_with_class(OBJECT_CLASS(machine_class)));
+    if (hedgehog_init_state.standalone_cpu_group) {
+        hedgehog_backend_set_cpu_topology(
+            current_machine, hedgehog_init_state.requested_cpu_count);
+    }
     object_property_add_child(object_get_root(), "machine", OBJECT(current_machine));
     hedgehog_backend_create_machine_containers(OBJECT(current_machine));
 
@@ -1197,6 +2092,10 @@ static void hedgehog_backend_init_tcg_accel(void)
     g_assert(ac);
 
     accel = ACCEL(object_new_with_class(OBJECT_CLASS(ac)));
+    if (hedgehog_init_state.standalone_cpu_group) {
+        object_property_set_str(OBJECT(accel), "thread", "single",
+                                &error_abort);
+    }
     ret = accel_init_machine(accel, current_machine);
     g_assert(ret == 0);
 
@@ -1639,9 +2538,9 @@ HedgehogBackend *hedgehog_backend_new(const char *cpu_type, Error **errp)
     return hedgehog_backend_new_with_machine(cpu_type, NULL, errp);
 }
 
-HedgehogBackend *hedgehog_backend_new_with_machine(const char *cpu_type,
-                                                   const char *machine_type,
-                                                   Error **errp)
+static HedgehogBackend *hedgehog_backend_new_cpu(
+    const char *cpu_type, const char *machine_type, QDict *properties,
+    HedgehogBackend *group_root, Error **errp)
 {
     Error *local_err = NULL;
     g_autofree char *requested_machine =
@@ -1654,6 +2553,13 @@ HedgehogBackend *hedgehog_backend_new_with_machine(const char *cpu_type,
     ObjectClass *cpu_class;
 
     BQL_LOCK_GUARD();
+
+    if (hedgehog_clock.configured &&
+        (board_backed || (hedgehog_clock.claimed && !group_root))) {
+        error_setg(errp,
+                   "deterministic clock requires one standalone CPU owner");
+        return NULL;
+    }
 
     if (!cpu_type && !board_backed) {
         error_setg(errp, "a concrete CPU type is required");
@@ -1695,6 +2601,13 @@ HedgehogBackend *hedgehog_backend_new_with_machine(const char *cpu_type,
     }
 
     uc = g_new0(HedgehogBackend, 1);
+    uc->group_root = group_root ?: uc;
+    if (!group_root) {
+        uc->group_cpus = g_ptr_array_new();
+        g_ptr_array_add(uc->group_cpus, uc);
+    } else {
+        uc->cpu_index = group_root->group_cpus->len;
+    }
     uc->board_backed = board_backed;
     uc->ram_regions = g_ptr_array_new();
     uc->mmio_mappings = g_ptr_array_new();
@@ -1712,12 +2625,15 @@ HedgehogBackend *hedgehog_backend_new_with_machine(const char *cpu_type,
         uc->cpu = cpu;
         uc->active_as = &address_space_memory;
     } else {
-        memory_region_init(&uc->root, NULL, "hedgehog-memory", UINT64_MAX);
-        uc->owns_memory_root = true;
-
-        address_space_init(&uc->as, &uc->root, "hedgehog-memory");
-        uc->owns_address_space = true;
-        uc->active_as = &uc->as;
+        if (!group_root) {
+            memory_region_init(&uc->root, NULL, "hedgehog-memory", UINT64_MAX);
+            uc->owns_memory_root = true;
+            address_space_init(&uc->as, &uc->root, "hedgehog-memory");
+            uc->owns_address_space = true;
+            uc->active_as = &uc->as;
+        } else {
+            uc->active_as = group_root->active_as;
+        }
 
         cpu_class = hedgehog_backend_lookup_cpu_class(cpu_type, errp);
         if (!cpu_class) {
@@ -1736,7 +2652,26 @@ HedgehogBackend *hedgehog_backend_new_with_machine(const char *cpu_type,
             }
         }
 
-        object_property_set_link(cpuobj, "memory", OBJECT(&uc->root), &local_err);
+        if (properties) {
+            const QDictEntry *entry;
+
+            for (entry = qdict_first(properties); entry;
+                 entry = qdict_next(properties, entry)) {
+                const char *value = qstring_get_str(
+                    qobject_to(QString, qdict_entry_value(entry)));
+
+                object_property_parse(cpuobj, qdict_entry_key(entry), value,
+                                       &local_err);
+                if (local_err) {
+                    error_propagate(errp, local_err);
+                    object_unref(cpuobj);
+                    hedgehog_backend_free(uc);
+                    return NULL;
+                }
+            }
+        }
+        object_property_set_link(cpuobj, "memory",
+                                  OBJECT(&uc->group_root->root), &local_err);
         if (local_err) {
             error_propagate(errp, local_err);
             object_unref(cpuobj);
@@ -1773,6 +2708,10 @@ HedgehogBackend *hedgehog_backend_new_with_machine(const char *cpu_type,
     hedgehog_backend_keep_standalone_cpu_stopped(uc);
     /* No asynchronous caller can exist before the handle is returned. */
     hedgehog_backend_reset_stop(uc);
+    if (hedgehog_clock.configured && !group_root) {
+        hedgehog_clock.owner = uc;
+        hedgehog_clock.claimed = true;
+    }
     /* Standalone clocks run only during direct execution. Board-backed
      * sessions retain their existing VM-clock lifecycle. */
     if (board_backed) {
@@ -1780,6 +2719,107 @@ HedgehogBackend *hedgehog_backend_new_with_machine(const char *cpu_type,
         qemu_clock_enable(QEMU_CLOCK_VIRTUAL, true);
     }
     return uc;
+}
+
+HedgehogBackend *hedgehog_backend_new_with_machine(const char *cpu_type,
+                                                   const char *machine_type,
+                                                   Error **errp)
+{
+    return hedgehog_backend_new_cpu(cpu_type, machine_type, NULL, NULL, errp);
+}
+
+HedgehogBackend *hedgehog_backend_new_cpus(const char *configuration,
+                                           Error **errp)
+{
+    QObject *parsed = NULL;
+    QList *configs;
+    const QListEntry *entry;
+    HedgehogBackend *root = NULL;
+
+    if (!configuration) {
+        error_setg(errp, "CPU configuration array is required");
+        goto out;
+    }
+    parsed = qobject_from_json(configuration, errp);
+    configs = qobject_to(QList, parsed);
+    if (!configs || qlist_empty(configs) || qlist_size(configs) > 256) {
+        if (parsed) {
+            error_setg(errp, "CPU configuration must contain 1..256 entries");
+        }
+        goto out;
+    }
+    /*
+     * Validate shape before creating any native CPU. QOM validates each
+     * property against the actual requested CPU type before realization.
+     */
+    QLIST_FOREACH_ENTRY(configs, entry) {
+        QDict *config = qobject_to(QDict, qlist_entry_obj(entry));
+        QDict *properties = config ?
+            qobject_to(QDict, qdict_get(config, "properties")) : NULL;
+        const QDictEntry *property;
+
+        if (!config || !qdict_get_try_str(config, "cpu_type") ||
+            !*qdict_get_str(config, "cpu_type") || qdict_size(config) != 2 ||
+            !properties) {
+            error_setg(errp,
+                       "each CPU needs cpu_type and a property dictionary");
+            goto out;
+        }
+        for (property = qdict_first(properties); property;
+             property = qdict_next(properties, property)) {
+            if (!qobject_to(QString, qdict_entry_value(property)) ||
+                !strcmp(qdict_entry_key(property), "memory") ||
+                !strcmp(qdict_entry_key(property), "secure-memory")) {
+                error_setg(errp, "CPU properties require strings and cannot "
+                           "replace the group's memory links");
+                goto out;
+            }
+        }
+    }
+    g_mutex_lock(&hedgehog_init_lock);
+    if (hedgehog_init_state.runtime_initialized) {
+        g_mutex_unlock(&hedgehog_init_lock);
+        error_setg(errp,
+                   "construct the CPU group before native initialization");
+        goto out;
+    }
+    hedgehog_init_state.standalone_cpu_group = true;
+    hedgehog_init_state.requested_cpu_count = qlist_size(configs);
+    g_mutex_unlock(&hedgehog_init_lock);
+    if (!hedgehog_backend_initialize(errp)) {
+        goto out;
+    }
+    {
+        MachineState *machine = MACHINE(qdev_get_machine());
+        BQL_LOCK_GUARD();
+
+        if (first_cpu) {
+            error_setg(errp, "construct the standalone CPU group before any "
+                       "CPU is realized in the native machine");
+            goto out;
+        }
+        hedgehog_backend_set_cpu_topology(machine, qlist_size(configs));
+    }
+    QLIST_FOREACH_ENTRY(configs, entry) {
+        QDict *config = qobject_to(QDict, qlist_entry_obj(entry));
+        HedgehogBackend *cpu = hedgehog_backend_new_cpu(
+            qdict_get_str(config, "cpu_type"), NULL,
+            qdict_get_qdict(config, "properties"), root, errp);
+
+        if (!cpu) {
+            hedgehog_backend_free(root);
+            root = NULL;
+            goto out;
+        }
+        if (!root) {
+            root = cpu;
+        } else {
+            g_ptr_array_add(root->group_cpus, cpu);
+        }
+    }
+out:
+    qobject_unref(parsed);
+    return root;
 }
 
 void hedgehog_backend_free(HedgehogBackend *uc)
@@ -1791,6 +2831,26 @@ void hedgehog_backend_free(HedgehogBackend *uc)
 
     if (!uc) {
         return;
+    }
+
+    if (uc->group_root && uc->group_root != uc &&
+        hedgehog_backend_cpu_view(uc->group_root, uc->cpu_index) == uc) {
+        /* Borrowed handles are owned by the root group. */
+        return;
+    }
+    if (uc->group_cpus) {
+        for (i = 1; i < uc->group_cpus->len; i++) {
+            HedgehogBackend *child = g_ptr_array_index(uc->group_cpus, i);
+
+            child->group_root = NULL;
+            hedgehog_backend_free(child);
+        }
+        g_ptr_array_free(uc->group_cpus, true);
+        uc->group_cpus = NULL;
+    }
+
+    if (hedgehog_clock.owner == uc) {
+        hedgehog_clock.owner = NULL;
     }
 
     if (uc->host_timer) {
@@ -1911,6 +2971,7 @@ static bool hedgehog_backend_map_ram_common(HedgehogBackend *uc,
     HedgehogRAMRegion *region;
     guint i;
 
+    uc = hedgehog_backend_group_root(uc);
     BQL_LOCK_GUARD();
 
     if (!uc || !size) {
@@ -1989,8 +3050,10 @@ bool hedgehog_backend_set_dirty_ram_tracking(
 {
     guint i;
 
+    uc = hedgehog_backend_group_root(uc);
     BQL_LOCK_GUARD();
-    if (!uc || uc->board_backed || uc->execution_started) {
+    if (!uc || uc->board_backed ||
+        hedgehog_backend_group_execution_started(uc)) {
         error_setg(errp, "dirty-RAM tracking requires a fresh standalone backend");
         return false;
     }
@@ -2022,6 +3085,7 @@ bool hedgehog_backend_collect_dirty_ram_pages(
     size_t total = 0;
     guint i;
 
+    uc = hedgehog_backend_group_root(uc);
     BQL_LOCK_GUARD();
 
     if (!uc || !count || uc->board_backed || !uc->dirty_ram_tracking) {
@@ -2029,8 +3093,7 @@ bool hedgehog_backend_collect_dirty_ram_pages(
                    "dirty-RAM collection requires enabled standalone tracking and count");
         return false;
     }
-    if (uc->cpu && (qatomic_read(&uc->cpu->running) ||
-                    hedgehog_exec_hook_direct_run_active(uc->cpu))) {
+    if (!hedgehog_backend_group_stopped(uc)) {
         error_setg(errp, "dirty-RAM collection requires a stopped CPU");
         return false;
     }
@@ -2118,6 +3181,7 @@ bool hedgehog_backend_map_mmio(HedgehogBackend *uc, const char *name,
     Object *obj;
     guint i;
 
+    uc = hedgehog_backend_group_root(uc);
     BQL_LOCK_GUARD();
 
     if (!uc || !size) {
@@ -2187,6 +3251,7 @@ bool hedgehog_backend_mem_unmap(HedgehogBackend *uc, hwaddr addr,
     guint i;
     uint64_t end;
 
+    uc = hedgehog_backend_group_root(uc);
     BQL_LOCK_GUARD();
 
     if (!uc || !size) {
@@ -2308,6 +3373,24 @@ MemTxResult hedgehog_backend_mem_write(HedgehogBackend *uc, hwaddr addr,
                                buf, len);
 }
 
+int hedgehog_backend_reg_size(HedgehogBackend *uc, int regno, Error **errp)
+{
+    g_autoptr(GByteArray) reg = NULL;
+    int reg_len;
+
+    if (!uc || !uc->cpu || regno < 0 || !uc->cpu->cc->gdb_read_register) {
+        error_setg(errp, "register size requires a CPU and readable register");
+        return -1;
+    }
+    reg = g_byte_array_new();
+    reg_len = gdb_read_register(uc->cpu, reg, regno);
+    if (reg_len <= 0 || reg->len < reg_len) {
+        error_setg(errp, "failed to get size of register %d", regno);
+        return -1;
+    }
+    return reg_len;
+}
+
 int hedgehog_backend_reg_read(HedgehogBackend *uc, int regno,
                              uint8_t *buf, size_t buf_size,
                              Error **errp)
@@ -2332,7 +3415,7 @@ int hedgehog_backend_reg_read(HedgehogBackend *uc, int regno,
     }
 
     reg = g_byte_array_new();
-    reg_len = cc->gdb_read_register(uc->cpu, reg, regno);
+    reg_len = gdb_read_register(uc->cpu, reg, regno);
     if (reg_len <= 0 || reg->len < reg_len) {
         error_setg(errp, "failed to read register %d", regno);
         return -1;
@@ -2352,8 +3435,9 @@ int hedgehog_backend_reg_write(HedgehogBackend *uc, int regno,
                               Error **errp)
 {
     const CPUClass *cc;
+    g_autoptr(GByteArray) current = NULL;
     g_autofree uint8_t *tmp = NULL;
-    size_t tmp_size;
+    int expected_len;
     int reg_len;
 
     if (!uc || !buf) {
@@ -2366,16 +3450,28 @@ int hedgehog_backend_reg_write(HedgehogBackend *uc, int regno,
     }
 
     cc = uc->cpu->cc;
-    if (!cc->gdb_write_register) {
-        error_setg(errp, "target does not expose gdb register write callback");
+    if (!cc->gdb_read_register || !cc->gdb_write_register) {
+        error_setg(errp, "target does not expose gdb register callbacks");
         return -1;
     }
 
-    tmp_size = MAX(buf_size, sizeof(uint64_t));
-    tmp = g_malloc0(tmp_size);
-    memcpy(tmp, buf, buf_size);
-    reg_len = cc->gdb_write_register(uc->cpu, tmp, regno);
-    if (reg_len <= 0 || (size_t)reg_len > buf_size) {
+    /*
+     * Registered coprocessor banks can be wider than a core register. Query
+     * the selected CPU's own bank before giving a setter any input, so a
+     * short or oversized packet cannot mutate state or trigger an overread.
+     */
+    current = g_byte_array_new();
+    expected_len = gdb_read_register(uc->cpu, current, regno);
+    if (expected_len <= 0 || current->len < expected_len ||
+        buf_size != (size_t)expected_len) {
+        error_setg(errp, "invalid input width for register %d", regno);
+        return -1;
+    }
+
+    tmp = g_memdup2(buf, buf_size);
+    hedgehog_exec_hook_clear_instruction_marker_resume(uc->cpu);
+    reg_len = gdb_write_register(uc->cpu, tmp, regno);
+    if (reg_len != expected_len) {
         error_setg(errp, "failed to write register %d", regno);
         return -1;
     }
@@ -2413,6 +3509,7 @@ static void hedgehog_backend_clear_instruction_markers_locked(
     if (!uc) {
         return;
     }
+    hedgehog_exec_hook_clear_instruction_marker_resume(uc->cpu);
     if (uc->cpu && uc->instruction_marker_breakpoints) {
         for (i = 0; i < uc->instruction_marker_breakpoints->len; i++) {
             CPUBreakpoint *bp = g_ptr_array_index(
@@ -2501,7 +3598,8 @@ bool hedgehog_backend_set_instruction_markers(
 
     BQL_LOCK_GUARD();
 
-    if (!uc || uc->board_backed || uc->execution_started) {
+    if (!uc || uc->board_backed ||
+        hedgehog_backend_group_execution_started(uc)) {
         error_setg(errp,
                    "Instruction markers require a fresh standalone backend");
         return false;
@@ -2550,7 +3648,8 @@ bool hedgehog_backend_set_instruction_marker_aarch64_gpr_filter(
 
     BQL_LOCK_GUARD();
 
-    if (!uc || uc->board_backed || uc->execution_started) {
+    if (!uc || uc->board_backed ||
+        hedgehog_backend_group_execution_started(uc)) {
         error_setg(errp,
                    "Instruction-marker filters require a fresh standalone backend");
         return false;
@@ -2617,7 +3716,8 @@ bool hedgehog_backend_set_write_watchpoint(
 
     BQL_LOCK_GUARD();
 
-    if (!uc || uc->board_backed || uc->execution_started) {
+    if (!uc || uc->board_backed ||
+        hedgehog_backend_group_execution_started(uc)) {
         error_setg(errp,
                    "Write watchpoints require a fresh standalone backend");
         return false;
@@ -2687,7 +3787,7 @@ bool hedgehog_backend_set_invalid_mem_diagnostic_capture(
         error_setg(errp, "invalid-memory diagnostic capture requires backend");
         return false;
     }
-    if (uc->execution_started) {
+    if (hedgehog_backend_group_execution_started(uc)) {
         error_setg(errp,
                    "invalid-memory diagnostic capture must be configured before execution");
         return false;
@@ -2709,12 +3809,14 @@ void hedgehog_backend_reset(HedgehogBackend *uc)
 
     g_assert(uc);
     hedgehog_backend_keep_standalone_cpu_stopped(uc);
+    hedgehog_exec_hook_clear_instruction_marker_resume(uc->cpu);
     cpu_reset(uc->cpu);
     hedgehog_backend_apply_arm64_reset_state(uc, &error_abort);
-    /* A reset cannot complete a call issued before it. Keep any delivery queue
-     * intact for the direct runner, but discard stale correlation candidates. */
-    g_queue_clear_full(&uc->system_call_pending,
-                       hedgehog_backend_free_system_call_pending);
+    /*
+     * A reset cannot complete a call issued before it. Keep any delivery queue
+     * intact for the direct runner, but discard stale correlation candidates.
+     */
+    hedgehog_backend_clear_system_call_pending(&uc->system_call_pending);
     hedgehog_backend_keep_standalone_cpu_stopped(uc);
     hedgehog_backend_reset_stop(uc);
     uc->invalid_mem_seen = false;
@@ -2736,17 +3838,248 @@ bool hedgehog_backend_request_cpu_reset(HedgehogBackend *uc, Error **errp)
         return false;
     }
 
-    /* Apply the reset only at the direct-run event boundary.  Callers may use
-     * this from an observer, but cannot mutate guest architectural state. */
+    /*
+     * Apply the reset only at the direct-run event boundary.  Callers may use
+     * this from an observer, but cannot mutate guest architectural state.
+     */
     uc->cpu_reset_requested = true;
     cpu_exit(uc->cpu);
     qemu_cond_broadcast(uc->cpu->halt_cond);
     return true;
 }
 
+bool hedgehog_backend_request_cpu_power(HedgehogBackend *uc, bool powered_on,
+                                        bool reset, Error **errp)
+{
+    const HedgehogArchOps *ops = hedgehog_arch_ops();
+    BQL_LOCK_GUARD();
+
+    if (!uc || !uc->cpu || uc->board_backed || !ops ||
+        !ops->cpu_powered_on || !ops->set_cpu_power) {
+        error_setg(errp, "CPU power requires a supported standalone CPU");
+        return false;
+    }
+    if (!powered_on && reset) {
+        error_setg(errp, "power-off cannot request a power-on reset");
+        return false;
+    }
+    /*
+     * An identical posted device command is idempotent; conflicting commands
+     * cannot silently overwrite an uncommitted power transition.
+     */
+    if (uc->cpu_power_requested &&
+        (uc->cpu_power_on != powered_on || uc->cpu_power_reset != reset)) {
+        error_setg(errp, "CPU already has a different pending power request");
+        return false;
+    }
+    uc->cpu_power_on = powered_on;
+    uc->cpu_power_reset = reset;
+    uc->cpu_power_requested = true;
+    cpu_exit(uc->cpu);
+    qemu_cond_broadcast(uc->cpu->halt_cond);
+    return true;
+}
+
+bool hedgehog_backend_cpu_power_state(HedgehogBackend *uc,
+                                      HedgehogCPUPowerState *state,
+                                      Error **errp)
+{
+    const HedgehogArchOps *ops = hedgehog_arch_ops();
+    uint64_t instructions;
+    BQL_LOCK_GUARD();
+
+    if (!uc || !state || !ops || !ops->cpu_powered_on || uc->board_backed) {
+        error_setg(errp, "CPU power state requires a supported standalone CPU");
+        return false;
+    }
+    if (qatomic_read(&uc->direct_run_thread) &&
+        qatomic_read(&uc->direct_run_thread) != g_thread_self()) {
+        error_setg(errp, "CPU power observation rejects foreign execution");
+        return false;
+    }
+    instructions = uc->instruction_count;
+    if (hedgehog_clock.configured &&
+        qatomic_read(&uc->direct_run_thread) == g_thread_self()) {
+        instructions += icount_get_raw() - uc->run_instruction_start;
+    }
+    *state = (HedgehogCPUPowerState) {
+        .version = 1, .size = sizeof(*state), .cpu_index = uc->cpu_index,
+        .powered_on = ops->cpu_powered_on(uc->cpu),
+        .power_pending = uc->cpu_power_requested,
+        .pending_powered_on = uc->cpu_power_on,
+        .pending_reset = uc->cpu_power_reset,
+        .reset_pending = uc->cpu_reset_requested,
+        .instruction_count = instructions,
+        .instruction_count_valid = hedgehog_clock.configured,
+        .halted = uc->cpu->halted,
+        .events_pending = !g_queue_is_empty(&uc->cpu_output_events) ||
+            !g_queue_is_empty(&uc->system_call_events) ||
+            !g_queue_is_empty(&uc->cpu_wait_events) || uc->host_timer_pending,
+        .runnable = ops->cpu_powered_on(uc->cpu) &&
+            (!uc->cpu->halted || cpu_has_work(uc->cpu)),
+    };
+    return true;
+}
+
+bool hedgehog_backend_arm_cpu_identity(HedgehogBackend *uc,
+                                       HedgehogArmCPUIdentity *state,
+                                       size_t state_size,
+                                       Error **errp)
+{
+    const HedgehogArchOps *ops = hedgehog_arch_ops();
+    BQL_LOCK_GUARD();
+
+    if (!uc || !uc->cpu || !state || state_size != sizeof(*state) ||
+        !ops || !ops->arm_cpu_identity) {
+        error_setg(errp, "ARM CPU identity is unavailable");
+        return false;
+    }
+    if (qatomic_read(&uc->cpu->running) &&
+        (qatomic_read(&uc->direct_run_thread) != g_thread_self() ||
+         !uc->cpu->neg.can_do_io)) {
+        error_setg(errp,
+                   "ARM identity needs a stopped CPU or owner I/O boundary");
+        return false;
+    }
+    *state = (HedgehogArmCPUIdentity) {
+        .version = 1, .size = sizeof(*state), .cpu_index = uc->cpu_index,
+    };
+    return ops->arm_cpu_identity(uc->cpu, state, errp);
+}
+
+bool hedgehog_backend_validate_arm_cpu_identity(
+    HedgehogBackend *uc, const HedgehogArmCPUIdentity *state, Error **errp)
+{
+    HedgehogArmCPUIdentity actual;
+    BQL_LOCK_GUARD();
+
+    if (!state || !hedgehog_backend_arm_cpu_identity(
+                       uc, &actual, sizeof(actual), errp)) {
+        if (!state) {
+            error_setg(errp, "ARM CPU identity packet is required");
+        }
+        return false;
+    }
+    if (state->version != 1 || state->size != sizeof(*state) ||
+        state->cpu_index != actual.cpu_index || state->current_el > 3 ||
+        state->affinity != actual.affinity || state->midr != actual.midr) {
+        error_setg(errp, "ARM identity token does not match this physical CPU");
+        return false;
+    }
+    return true;
+}
+
+bool hedgehog_backend_restore_arm_virtual_identity(
+    HedgehogBackend *uc, const HedgehogArmCPUIdentity *state, Error **errp)
+{
+    const HedgehogArchOps *ops = hedgehog_arch_ops();
+    BQL_LOCK_GUARD();
+
+    if (!hedgehog_backend_validate_arm_cpu_identity(uc, state, errp)) {
+        return false;
+    }
+    if (!hedgehog_backend_group_stopped(uc) ||
+        qatomic_read(&hedgehog_backend_group_root(uc)->active_cpu)) {
+        error_setg(errp,
+                   "ARM virtual identity restore requires a stopped group");
+        return false;
+    }
+    if (!ops->restore_arm_virtual_identity) {
+        error_setg(errp, "ARM virtual identity restore is unavailable");
+        return false;
+    }
+    return ops->restore_arm_virtual_identity(uc->cpu, state->vmpidr_el2,
+                                               state->vpidr_el2, errp);
+}
+
+bool hedgehog_backend_validate_cpu_control_state(
+    HedgehogBackend *uc, const HedgehogCPUPowerState *state, Error **errp)
+{
+    BQL_LOCK_GUARD();
+
+    if (!uc || !state) {
+        error_setg(errp, "CPU control validation needs a CPU and packet");
+        return false;
+    }
+    if (state->version != 1 || state->size != sizeof(*state) ||
+        state->cpu_index != uc->cpu_index || state->powered_on > 1 ||
+        state->power_pending > 1 || state->pending_powered_on > 1 ||
+        state->pending_reset > 1 || state->reset_pending > 1 ||
+        state->halted > 1 ||
+        state->events_pending > 1 || state->runnable > 1 ||
+        state->events_pending ||
+        state->instruction_count_valid != hedgehog_clock.configured ||
+        state->instruction_count > INT64_MAX ||
+        (!state->instruction_count_valid && state->instruction_count) ||
+        (!state->powered_on && (!state->halted || state->runnable)) ||
+        (state->power_pending && !state->pending_powered_on &&
+         state->pending_reset)) {
+        error_setg(errp, "incompatible historical CPU control state");
+        return false;
+    }
+    return true;
+}
+
+bool hedgehog_backend_restore_cpu_control_state(
+    HedgehogBackend *uc, const HedgehogCPUPowerState *state, Error **errp)
+{
+    HedgehogCPUPowerState actual;
+    BQL_LOCK_GUARD();
+
+    if (!hedgehog_backend_validate_cpu_control_state(uc, state, errp)) {
+        return false;
+    }
+    if (!hedgehog_backend_group_stopped(uc)) {
+        error_setg(errp, "CPU control restore requires a stopped group");
+        return false;
+    }
+    if (!hedgehog_backend_cpu_power_state(uc, &actual, errp)) {
+        return false;
+    }
+    if (state->powered_on != actual.powered_on ||
+        state->halted != actual.halted || actual.events_pending) {
+        error_setg(errp, "restore matching architectural CPU power/wait state "
+                   "before its compatible control state");
+        return false;
+    }
+    uc->cpu_power_requested = state->power_pending;
+    uc->cpu_power_on = state->pending_powered_on;
+    uc->cpu_power_reset = state->pending_reset;
+    uc->cpu_reset_requested = state->reset_pending;
+    uc->instruction_count = state->instruction_count;
+    return true;
+}
+
+static bool hedgehog_backend_apply_pending_cpu_power(HedgehogBackend *uc)
+{
+    const HedgehogArchOps *ops = hedgehog_arch_ops();
+    bool powered_on, reset;
+    BQL_LOCK_GUARD();
+
+    if (!uc->cpu_power_requested) {
+        return false;
+    }
+    powered_on = uc->cpu_power_on;
+    reset = uc->cpu_power_reset;
+    uc->cpu_power_requested = false;
+    if (reset) {
+        hedgehog_backend_reset(uc);
+    }
+    if (reset || !powered_on || !ops->cpu_powered_on(uc->cpu)) {
+        ops->set_cpu_power(uc->cpu, powered_on, &error_abort);
+    }
+    if (reset) {
+        /* The observer is delivered outside BQL by the direct runner. */
+        uc->cpu_reset_requested = false;
+    }
+    return reset;
+}
+
 static bool hedgehog_backend_apply_pending_cpu_reset(HedgehogBackend *uc)
 {
     bool requested;
+    const HedgehogArchOps *ops = hedgehog_arch_ops();
+    bool powered_on;
 
     {
         BQL_LOCK_GUARD();
@@ -2756,8 +4089,94 @@ static bool hedgehog_backend_apply_pending_cpu_reset(HedgehogBackend *uc)
     if (!requested) {
         return false;
     }
+    powered_on = ops && ops->cpu_powered_on && ops->cpu_powered_on(uc->cpu);
     hedgehog_backend_reset(uc);
+    if (ops && ops->set_cpu_power) {
+        BQL_LOCK_GUARD();
+        ops->set_cpu_power(uc->cpu, powered_on, &error_abort);
+    }
     hedgehog_backend_dispatch_cpu_reset_observer(uc);
+    return true;
+}
+
+bool hedgehog_backend_clear_exclusive_reservation(HedgehogBackend *uc,
+                                                 Error **errp)
+{
+    const HedgehogArchOps *ops = hedgehog_arch_ops();
+    g_autoptr(BQLLockAuto) acquired_bql = NULL;
+    HedgehogBackend *root = hedgehog_backend_group_root(uc);
+    HedgehogBackend *active;
+    bool callback_owner = false;
+    unsigned index;
+
+    if (!uc || !uc->cpu || uc->board_backed) {
+        error_setg(errp,
+                   "exclusive reservation clear requires a standalone backend");
+        return false;
+    }
+    if (!ops || !ops->clear_exclusive_reservation) {
+        error_setg(errp, "exclusive reservation clear is unavailable");
+        return false;
+    }
+    active = qatomic_read(&root->active_cpu);
+    if (active && qatomic_read(&root->active_thread) != g_thread_self()) {
+        error_setg(errp,
+                   "exclusive reservation clear rejects a foreign direct-run thread");
+        return false;
+    }
+    if (!bql_locked()) {
+        if (!bql_trylock()) {
+            error_setg(errp, "exclusive reservation clear requires an "
+                       "uncontended BQL or existing BQL ownership");
+            return false;
+        }
+        acquired_bql = (BQLLockAuto *)(uintptr_t)1;
+    }
+    if (active) {
+        callback_owner = hedgehog_exec_hook_direct_run_active(active->cpu) &&
+            qatomic_read(&active->direct_run_thread) == g_thread_self() &&
+            (!qatomic_read(&active->cpu->running) ||
+             active->cpu->neg.can_do_io);
+        if (!callback_owner &&
+            qatomic_read(&root->active_thread) == g_thread_self() &&
+            hedgehog_backend_group_stopped(root)) {
+            /*
+             * Host-only observer delivery on a powered-off/stopped core.
+             * The group lease still excludes any other direct caller.
+             */
+            callback_owner = true;
+        }
+    }
+    if (active && !callback_owner) {
+        error_setg(errp,
+                   "exclusive reservation clear requires a stopped CPU or owner I/O boundary");
+        return false;
+    }
+    /*
+     * Validate every core before clearing any monitor. A host/companion write
+     * into shared RAM can invalidate a reservation on any group member.
+     */
+    for (index = 0; index < hedgehog_backend_cpu_count(root); index++) {
+        CPUState *cpu = hedgehog_backend_cpu_view(root, index)->cpu;
+
+        if (hedgehog_exec_hook_cpu_work_active(cpu)) {
+            error_setg(errp, "exclusive reservation clear has active CPU work");
+            return false;
+        }
+        if ((qatomic_read(&cpu->running) ||
+             hedgehog_exec_hook_direct_run_active(cpu)) &&
+            (!active || cpu != active->cpu || !callback_owner)) {
+            error_setg(errp,
+                       "exclusive reservation clear requires a stopped CPU or owner I/O boundary");
+            return false;
+        }
+    }
+    for (index = 0; index < hedgehog_backend_cpu_count(root); index++) {
+        if (!ops->clear_exclusive_reservation(
+                hedgehog_backend_cpu_view(root, index)->cpu, errp)) {
+            return false;
+        }
+    }
     return true;
 }
 
@@ -2771,6 +4190,7 @@ void hedgehog_backend_reset_stop(HedgehogBackend *uc)
 void hedgehog_backend_set_pc(HedgehogBackend *uc, vaddr addr)
 {
     g_assert(uc);
+    hedgehog_exec_hook_clear_instruction_marker_resume(uc->cpu);
     cpu_set_pc(uc->cpu, addr);
 }
 
@@ -2800,14 +4220,14 @@ static bool hedgehog_backend_dispatch_instruction_marker(HedgehogBackend *uc,
     if (!hedgehog_backend_has_instruction_marker(uc, pc)) {
         return false;
     }
+    if (!resume_guest &&
+        hedgehog_exec_hook_instruction_marker_resume_pending(uc->cpu, pc)) {
+        return false;
+    }
 
     if (!hedgehog_backend_instruction_marker_filter_matches(uc, uc->cpu, pc)) {
-        if (resume_guest) {
-            /* Pass this exact marker without changing guest state. */
-            hedgehog_exec_hook_resume_instruction_marker(uc->cpu, pc);
-            return true;
-        }
-        return false;
+        hedgehog_exec_hook_resume_instruction_marker(uc->cpu, pc);
+        return resume_guest;
     }
 
     stop = uc->instruction_marker_hook(uc, pc, uc->instruction_marker_opaque);
@@ -2822,8 +4242,7 @@ static bool hedgehog_backend_dispatch_instruction_marker(HedgehogBackend *uc,
         uc->cpu->exception_index = -1;
         qatomic_set(&uc->stop_requested, true);
         cpu_exit(uc->cpu);
-    } else if (resume_guest) {
-        /* Let the following cpu_exec pass this marker exactly once. */
+    } else {
         hedgehog_exec_hook_resume_instruction_marker(uc->cpu, pc);
     }
     return true;
@@ -2887,18 +4306,48 @@ static HedgehogRunResult hedgehog_backend_translate_run_result(int cpu_exit)
     }
 }
 
+static int hedgehog_backend_exec(HedgehogBackend *uc)
+{
+    int ret;
+
+    if (hedgehog_clock.configured) {
+        /*
+         * No dispatcher thread may own the replay mutex while this direct
+         * caller accounts instructions. Timers run at native boundaries.
+         */
+        {
+            BQL_LOCK_GUARD();
+            /*
+             * main_loop_wait() can invoke icount_start_warp_timer(), whose
+             * all-QEMU-CPUs-idle test cannot see external execution engines.
+             * Only the embedding's explicit idle API may advance idle time.
+             */
+            while (g_main_context_iteration(NULL, false)) {
+                /* Drain ready I/O without waiting for host time. */
+            }
+            qemu_clock_run_all_timers();
+        }
+        current_cpu = uc->cpu;
+        icount_prepare_for_run(uc->cpu, INT32_MAX);
+    }
+    cpu_exec_start(uc->cpu);
+    ret = cpu_exec(uc->cpu);
+    cpu_exec_end(uc->cpu);
+    if (hedgehog_clock.configured) {
+        icount_process_data(uc->cpu);
+    }
+    return ret;
+}
+
 HedgehogRunResult hedgehog_backend_run(HedgehogBackend *uc,
                                      uint64_t max_instructions,
                                      int *cpu_exit)
 {
+    g_auto(HedgehogGroupRunLease) lease = { 0 };
     int ret = EXCP_DEBUG;
     uint64_t i;
 
     g_assert(uc);
-    hedgehog_backend_keep_standalone_cpu_stopped(uc);
-    uc->execution_started = true;
-    uc->invalid_mem_seen = false;
-    hedgehog_exec_hook_clear_invalid_mem_diagnostic(uc);
 
     /*
      * Stop state is reset explicitly by the caller before it arms any
@@ -2912,8 +4361,95 @@ HedgehogRunResult hedgehog_backend_run(HedgehogBackend *uc,
         return HEDGEHOG_RUN_STOP_REQUESTED;
     }
 
+    {
+        const HedgehogArchOps *ops = hedgehog_arch_ops();
+        HedgehogBackend *root = hedgehog_backend_group_root(uc);
+        bool reset;
+
+        {
+            BQL_LOCK_GUARD();
+            unsigned index;
+
+            if (qatomic_read(&root->active_cpu)) {
+                if (cpu_exit) {
+                    *cpu_exit = EXCP_INTERRUPT;
+                }
+                return HEDGEHOG_RUN_EXCEPTION;
+            }
+            qatomic_set(&root->active_cpu, uc);
+            qatomic_set(&root->active_thread, g_thread_self());
+            lease.cpu = uc;
+            for (index = 0; index < hedgehog_backend_cpu_count(root); index++) {
+                CPUState *other = hedgehog_backend_cpu_view(root, index)->cpu;
+
+                while (hedgehog_exec_hook_cpu_work_active(other) &&
+                       !qatomic_read(&uc->stop_requested)) {
+                    qemu_cond_wait_bql(other->halt_cond);
+                }
+            }
+            if (qatomic_read(&uc->stop_requested)) {
+                if (cpu_exit) {
+                    *cpu_exit = EXCP_INTERRUPT;
+                }
+                return HEDGEHOG_RUN_STOP_REQUESTED;
+            }
+            reset = hedgehog_backend_apply_pending_cpu_power(uc);
+        }
+        if (reset) {
+            hedgehog_backend_dispatch_cpu_reset_observer(uc);
+        }
+        hedgehog_backend_apply_pending_cpu_reset(uc);
+        /*
+         * A powered-off CPU can still own host-visible timer/output events.
+         * Deliver those without executing it, so its embedding can drain
+         * pending work and reach whole-machine quiescence.
+         */
+        hedgehog_backend_dispatch_cpu_outputs(uc);
+        hedgehog_backend_dispatch_system_call_events(uc);
+        hedgehog_backend_dispatch_cpu_wait_events(uc);
+        {
+            BQL_LOCK_GUARD();
+            if (ops && ops->cpu_powered_on &&
+                !ops->cpu_powered_on(uc->cpu)) {
+                if (cpu_exit) {
+                    *cpu_exit = EXCP_HALTED;
+                }
+                return HEDGEHOG_RUN_HALTED;
+            }
+            /*
+             * Only one directly executing CPU is admitted in the group.
+             * The process-level lock protects queued-work handoffs; this
+             * group lease additionally excludes simultaneous host callers.
+             */
+        }
+    }
+
+    if (hedgehog_clock.configured) {
+        BQL_LOCK_GUARD();
+        if (hedgehog_clock.owner != hedgehog_backend_group_root(uc) ||
+            hedgehog_clock.run_active) {
+            if (cpu_exit) {
+                *cpu_exit = EXCP_INTERRUPT;
+            }
+            return HEDGEHOG_RUN_EXCEPTION;
+        }
+        hedgehog_clock.run_active = true;
+        hedgehog_clock.run_thread = g_thread_self();
+    }
+
+    hedgehog_backend_keep_standalone_cpu_stopped(uc);
+    uc->execution_started = true;
+    uc->invalid_mem_seen = false;
+    hedgehog_exec_hook_clear_invalid_mem_diagnostic(uc);
+
+    if (!hedgehog_backend_begin_direct_run(uc)) {
+        if (cpu_exit) {
+            *cpu_exit = EXCP_INTERRUPT;
+        }
+        return HEDGEHOG_RUN_STOP_REQUESTED;
+    }
+
     if (max_instructions == 0) {
-        hedgehog_backend_begin_direct_run(uc);
         do {
             hedgehog_backend_dispatch_cpu_outputs(uc);
             hedgehog_backend_dispatch_system_call_events(uc);
@@ -2922,9 +4458,7 @@ HedgehogRunResult hedgehog_backend_run(HedgehogBackend *uc,
                 ret = EXCP_INTERRUPT;
                 continue;
             }
-            cpu_exec_start(uc->cpu);
-            ret = cpu_exec(uc->cpu);
-            cpu_exec_end(uc->cpu);
+            ret = hedgehog_backend_exec(uc);
             hedgehog_backend_process_queued_cpu_work(uc->cpu);
             if (ret == EXCP_DEBUG &&
                 (hedgehog_backend_dispatch_write_watchpoint(uc) ||
@@ -2942,6 +4476,14 @@ HedgehogRunResult hedgehog_backend_run(HedgehogBackend *uc,
             }
             if (!uc->board_backed && (ret == EXCP_HLT || ret == EXCP_HALTED) &&
                 !qatomic_read(&uc->stop_requested)) {
+                /*
+                 * An external scheduler owns the all-engines-idle decision.
+                 * Never advance past runnable external execution engines.
+                 */
+                if (hedgehog_clock.configured ||
+                    hedgehog_backend_cpu_count(uc) > 1) {
+                    break;
+                }
                 hedgehog_backend_wait_for_interrupt(uc);
                 ret = EXCP_INTERRUPT;
             }
@@ -2976,7 +4518,6 @@ HedgehogRunResult hedgehog_backend_run(HedgehogBackend *uc,
      * exact. Keep QEMU's virtual clock enabled while stepping so architectural
      * timer reads such as CNT{P,V}CT_EL0 progress during firmware delay loops.
      */
-    hedgehog_backend_begin_direct_run(uc);
     cpu_single_step(uc->cpu, SSTEP_ENABLE | SSTEP_NOIRQ);
     for (i = 0; i < max_instructions;) {
         if (hedgehog_backend_dispatch_instruction_marker(uc, false) &&
@@ -2984,9 +4525,7 @@ HedgehogRunResult hedgehog_backend_run(HedgehogBackend *uc,
             ret = EXCP_INTERRUPT;
             break;
         }
-        cpu_exec_start(uc->cpu);
-        ret = cpu_exec(uc->cpu);
-        cpu_exec_end(uc->cpu);
+        ret = hedgehog_backend_exec(uc);
         hedgehog_backend_process_queued_cpu_work(uc->cpu);
         if (ret == EXCP_DEBUG &&
             hedgehog_backend_dispatch_write_watchpoint(uc)) {
@@ -3127,6 +4666,7 @@ bool hedgehog_backend_set_aarch64_reset_state(HedgehogBackend *uc,
     uc->arm64_reset_el = current_el;
     uc->arm64_reset_secure = secure;
 
+    hedgehog_exec_hook_clear_instruction_marker_resume(uc->cpu);
     if (!hedgehog_backend_apply_arm64_reset_state(uc, errp)) {
         uc->arm64_reset_state_configured = previous_configured;
         uc->arm64_reset_el = previous_el;
@@ -3149,7 +4689,7 @@ static bool hedgehog_backend_aarch64_cpreg_configurable(
                    "AArch64 CPREG configuration is only supported for standalone backends");
         return false;
     }
-    if (uc->execution_started) {
+    if (hedgehog_backend_group_execution_started(uc)) {
         error_setg(errp,
                    "AArch64 CPREG configuration must happen before guest execution");
         return false;
@@ -3209,6 +4749,79 @@ bool hedgehog_backend_set_aarch64_cp_reg_value(HedgehogBackend *uc,
     BQL_LOCK_GUARD();
     return ops->set_aarch64_cp_reg_value(
         uc->cpu, opc0, opc1, crn, crm, opc2, reset_value, value, errp);
+}
+
+static bool hedgehog_backend_stored_cpreg_state_ready(HedgehogBackend *uc,
+                                                     Error **errp)
+{
+    if (!uc || !uc->cpu || uc->board_backed ||
+        qatomic_read(&hedgehog_backend_group_root(uc)->active_cpu) ||
+        !hedgehog_backend_group_stopped(uc)) {
+        error_setg(errp, "AArch64 stored CPREG state requires a stopped group");
+        return false;
+    }
+    for (unsigned i = 0; i < hedgehog_backend_cpu_count(uc); i++) {
+        CPUState *cpu = hedgehog_backend_cpu_view(uc, i)->cpu;
+
+        if (hedgehog_exec_hook_cpu_work_active(cpu)) {
+            error_setg(errp, "AArch64 stored CPREG state has queued CPU work");
+            return false;
+        }
+    }
+    return true;
+}
+
+bool hedgehog_backend_aarch64_cp_reg_state(
+    HedgehogBackend *uc, HedgehogAArch64CPRegState *registers,
+    size_t capacity, size_t *count, Error **errp)
+{
+    const HedgehogArchOps *ops = hedgehog_arch_ops();
+    BQL_LOCK_GUARD();
+
+    if (!hedgehog_backend_stored_cpreg_state_ready(uc, errp)) {
+        return false;
+    }
+    if (!count || !ops || !ops->aarch64_cp_reg_state) {
+        error_setg(errp, "AArch64 stored CPREG state is unavailable");
+        return false;
+    }
+    return ops->aarch64_cp_reg_state(uc->cpu, registers, capacity, count, errp);
+}
+
+bool hedgehog_backend_validate_aarch64_cp_reg_state(
+    HedgehogBackend *uc, uint32_t version,
+    const HedgehogAArch64CPRegState *registers, size_t count, Error **errp)
+{
+    const HedgehogArchOps *ops = hedgehog_arch_ops();
+    BQL_LOCK_GUARD();
+
+    if (!hedgehog_backend_stored_cpreg_state_ready(uc, errp)) {
+        return false;
+    }
+    if (version != HEDGEHOG_AARCH64_CP_REG_STATE_VERSION ||
+        !ops || !ops->validate_aarch64_cp_reg_state) {
+        error_setg(errp, "unsupported AArch64 stored CPREG state version");
+        return false;
+    }
+    return ops->validate_aarch64_cp_reg_state(uc->cpu, registers, count, errp);
+}
+
+bool hedgehog_backend_restore_aarch64_cp_reg_state(
+    HedgehogBackend *uc, uint32_t version,
+    const HedgehogAArch64CPRegState *registers, size_t count, Error **errp)
+{
+    const HedgehogArchOps *ops = hedgehog_arch_ops();
+    BQL_LOCK_GUARD();
+
+    if (!hedgehog_backend_validate_aarch64_cp_reg_state(
+            uc, version, registers, count, errp)) {
+        return false;
+    }
+    if (!ops->restore_aarch64_cp_reg_state) {
+        error_setg(errp, "AArch64 stored CPREG restore is unavailable");
+        return false;
+    }
+    return ops->restore_aarch64_cp_reg_state(uc->cpu, registers, count, errp);
 }
 
 bool hedgehog_backend_arm_diagnostics(HedgehogBackend *uc,
@@ -3298,7 +4911,100 @@ bool hedgehog_backend_restore_arm_execution_state(
         error_setg(errp, "execution-state restore requires a stopped standalone backend");
         return false;
     }
+    hedgehog_exec_hook_clear_instruction_marker_resume(uc->cpu);
     return ops->restore_arm_execution_state(uc->cpu, state, errp);
+}
+
+static bool hedgehog_backend_wait_state_ready(HedgehogBackend *uc,
+                                              Error **errp)
+{
+    if (!uc || !uc->cpu || uc->board_backed ||
+        qatomic_read(&uc->cpu->running) ||
+        hedgehog_exec_hook_direct_run_active(uc->cpu) ||
+        (hedgehog_clock.owner == hedgehog_backend_group_root(uc) &&
+         hedgehog_clock.run_active)) {
+        error_setg(errp,
+                   "ARM wait state requires a stopped standalone backend");
+        return false;
+    }
+    if (uc->cpu_reset_requested ||
+        hedgehog_exec_hook_cpu_work_active(uc->cpu) ||
+        !cpu_work_list_empty(uc->cpu)) {
+        error_setg(errp, "ARM wait state has pending CPU reset or queued work");
+        return false;
+    }
+    if (uc->cpu->exception_index != -1) {
+        error_setg(errp,
+                   "ARM wait state has a pending architectural exception");
+        return false;
+    }
+    return true;
+}
+
+bool hedgehog_backend_arm_wait_state(
+    HedgehogBackend *uc, HedgehogArmWaitState *state, Error **errp)
+{
+    const HedgehogArchOps *ops = hedgehog_arch_ops();
+    BQL_LOCK_GUARD();
+
+    if (!hedgehog_backend_wait_state_ready(uc, errp)) {
+        return false;
+    }
+    if (!ops || !ops->arm_wait_state || !state) {
+        error_setg(errp, "ARM wait-state capture is unavailable");
+        return false;
+    }
+    return ops->arm_wait_state(uc->cpu, state, errp);
+}
+
+bool hedgehog_backend_validate_arm_wait_state(
+    HedgehogBackend *uc, const HedgehogArmWaitState *state, Error **errp)
+{
+    const HedgehogArchOps *ops = hedgehog_arch_ops();
+    BQL_LOCK_GUARD();
+
+    if (!hedgehog_backend_wait_state_ready(uc, errp)) {
+        return false;
+    }
+    if (!ops || !ops->validate_arm_wait_state) {
+        error_setg(errp, "ARM wait-state validation is unavailable");
+        return false;
+    }
+    return ops->validate_arm_wait_state(uc->cpu, state, errp);
+}
+
+bool hedgehog_backend_restore_arm_wait_configuration(
+    HedgehogBackend *uc, const HedgehogArmWaitState *state, Error **errp)
+{
+    const HedgehogArchOps *ops = hedgehog_arch_ops();
+    BQL_LOCK_GUARD();
+
+    if (!hedgehog_backend_wait_state_ready(uc, errp)) {
+        return false;
+    }
+    if (!ops || !ops->restore_arm_wait_configuration) {
+        error_setg(errp, "ARM wait-configuration restore is unavailable");
+        return false;
+    }
+    hedgehog_exec_hook_clear_instruction_marker_resume(uc->cpu);
+    return ops->restore_arm_wait_configuration(uc->cpu, state, errp);
+}
+
+bool hedgehog_backend_restore_arm_wait_state(
+    HedgehogBackend *uc, const HedgehogArmWaitState *state, Error **errp)
+{
+    const HedgehogArchOps *ops = hedgehog_arch_ops();
+    BQL_LOCK_GUARD();
+
+    if (!hedgehog_backend_wait_state_ready(uc, errp)) {
+        return false;
+    }
+    if (!ops || !ops->restore_arm_wait_state) {
+        error_setg(errp, "ARM wait-state restore is unavailable");
+        return false;
+    }
+    hedgehog_exec_hook_clear_instruction_marker_resume(uc->cpu);
+    return ops->restore_arm_wait_state(uc->cpu, state, errp);
 }
 
 CPUState *hedgehog_backend_cpu(HedgehogBackend *uc)

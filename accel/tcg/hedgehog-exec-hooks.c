@@ -27,10 +27,12 @@ typedef struct HedgehogExecHookEntry {
     bool invalid_mem_diagnostic_valid;
     HedgehogInvalidMemInfo invalid_mem_diagnostic;
     bool instruction_marker_resume_pending;
+    bool instruction_marker_attempt_active;
     vaddr instruction_marker_resume_pc;
     HedgehogInstructionMarkerFilterFunc instruction_marker_filter;
     void *instruction_marker_filter_opaque;
     bool direct_run_active;
+    bool cpu_work_active;
 } HedgehogExecHookEntry;
 
 static GHashTable *hedgehog_cpu_hooks;
@@ -143,8 +145,59 @@ bool hedgehog_exec_hook_direct_run_active(CPUState *cpu)
     return active;
 }
 
-bool hedgehog_exec_hook_consume_instruction_marker_resume(CPUState *cpu,
-                                                           vaddr pc)
+bool hedgehog_exec_hook_begin_cpu_work(CPUState *cpu)
+{
+    HedgehogExecHookEntry *entry;
+    bool admitted = true;
+
+    hedgehog_exec_hooks_ensure_init();
+    g_mutex_lock(&hedgehog_hooks_lock);
+    entry = g_hash_table_lookup(hedgehog_cpu_hooks, cpu);
+    if (entry) {
+        admitted = !entry->direct_run_active;
+        if (admitted) {
+            entry->cpu_work_active = true;
+        }
+    }
+    g_mutex_unlock(&hedgehog_hooks_lock);
+    return admitted;
+}
+
+void hedgehog_exec_hook_end_cpu_work(CPUState *cpu)
+{
+    HedgehogExecHookEntry *entry;
+    bool notify = false;
+
+    hedgehog_exec_hooks_ensure_init();
+    g_mutex_lock(&hedgehog_hooks_lock);
+    entry = g_hash_table_lookup(hedgehog_cpu_hooks, cpu);
+    if (entry) {
+        entry->cpu_work_active = false;
+        notify = true;
+    }
+    g_mutex_unlock(&hedgehog_hooks_lock);
+    if (notify) {
+        qemu_cond_broadcast(cpu->halt_cond);
+    }
+}
+
+bool hedgehog_exec_hook_cpu_work_active(CPUState *cpu)
+{
+    HedgehogExecHookEntry *entry;
+    bool active = false;
+
+    hedgehog_exec_hooks_ensure_init();
+    g_mutex_lock(&hedgehog_hooks_lock);
+    entry = g_hash_table_lookup(hedgehog_cpu_hooks, cpu);
+    if (entry) {
+        active = entry->cpu_work_active;
+    }
+    g_mutex_unlock(&hedgehog_hooks_lock);
+    return active;
+}
+
+bool hedgehog_exec_hook_instruction_marker_resume_pending(CPUState *cpu,
+                                                        vaddr pc)
 {
     HedgehogExecHookEntry *entry;
     bool resume = false;
@@ -156,13 +209,62 @@ bool hedgehog_exec_hook_consume_instruction_marker_resume(CPUState *cpu,
     hedgehog_exec_hooks_ensure_init();
     g_mutex_lock(&hedgehog_hooks_lock);
     entry = g_hash_table_lookup(hedgehog_cpu_hooks, cpu);
-    if (entry && entry->instruction_marker_resume_pending &&
-        entry->instruction_marker_resume_pc == pc) {
-        entry->instruction_marker_resume_pending = false;
-        resume = true;
+    if (entry && entry->instruction_marker_resume_pending) {
+        resume = entry->instruction_marker_resume_pc == pc;
+        if (!resume) {
+            entry->instruction_marker_resume_pending = false;
+            entry->instruction_marker_attempt_active = false;
+        }
     }
     g_mutex_unlock(&hedgehog_hooks_lock);
     return resume;
+}
+
+void hedgehog_exec_hook_begin_instruction_marker_attempt(CPUState *cpu,
+                                                       vaddr pc)
+{
+    HedgehogExecHookEntry *entry;
+
+    hedgehog_exec_hooks_ensure_init();
+    g_mutex_lock(&hedgehog_hooks_lock);
+    entry = g_hash_table_lookup(hedgehog_cpu_hooks, cpu);
+    if (entry) {
+        entry->instruction_marker_attempt_active =
+            entry->instruction_marker_resume_pending &&
+            entry->instruction_marker_resume_pc == pc;
+    }
+    g_mutex_unlock(&hedgehog_hooks_lock);
+}
+
+void hedgehog_exec_hook_end_instruction_marker_attempt(CPUState *cpu,
+                                                     bool started)
+{
+    HedgehogExecHookEntry *entry;
+
+    hedgehog_exec_hooks_ensure_init();
+    g_mutex_lock(&hedgehog_hooks_lock);
+    entry = g_hash_table_lookup(hedgehog_cpu_hooks, cpu);
+    if (entry && entry->instruction_marker_attempt_active) {
+        if (started) {
+            entry->instruction_marker_resume_pending = false;
+        }
+        entry->instruction_marker_attempt_active = false;
+    }
+    g_mutex_unlock(&hedgehog_hooks_lock);
+}
+
+void hedgehog_exec_hook_clear_instruction_marker_resume(CPUState *cpu)
+{
+    HedgehogExecHookEntry *entry;
+
+    hedgehog_exec_hooks_ensure_init();
+    g_mutex_lock(&hedgehog_hooks_lock);
+    entry = g_hash_table_lookup(hedgehog_cpu_hooks, cpu);
+    if (entry) {
+        entry->instruction_marker_resume_pending = false;
+        entry->instruction_marker_attempt_active = false;
+    }
+    g_mutex_unlock(&hedgehog_hooks_lock);
 }
 
 void hedgehog_exec_hook_resume_instruction_marker(CPUState *cpu, vaddr pc)
@@ -178,6 +280,7 @@ void hedgehog_exec_hook_resume_instruction_marker(CPUState *cpu, vaddr pc)
     entry = g_hash_table_lookup(hedgehog_cpu_hooks, cpu);
     if (entry) {
         entry->instruction_marker_resume_pending = true;
+        entry->instruction_marker_attempt_active = false;
         entry->instruction_marker_resume_pc = pc;
     }
     g_mutex_unlock(&hedgehog_hooks_lock);
