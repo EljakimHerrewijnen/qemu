@@ -619,7 +619,44 @@ static bool hedgehog_arm_clear_exclusive_reservation(CPUState *cpu,
         return false;
     }
     arm_clear_exclusive(&ARM_CPU(cpu)->env);
+    ARM_CPU(cpu)->env.hedgehog_exclusive_size = 0;
     return true;
+}
+
+static void hedgehog_arm_record_exclusive_ram(CPUState *cpu,
+                                              uint64_t ram_addr,
+                                              uint32_t size)
+{
+    CPUARMState *env = &ARM_CPU(cpu)->env;
+    env->hedgehog_exclusive_ram_addr = ram_addr;
+    env->hedgehog_exclusive_size = size;
+}
+
+static bool hedgehog_arm_coherent_ram_supported(CPUState *cpu, Error **errp)
+{
+    ARMCPU *arm = ARM_CPU(cpu);
+    if (arm_feature(&arm->env, ARM_FEATURE_M) ||
+        cpu_isar_feature(aa64_sve, arm) || cpu_isar_feature(aa64_sme, arm)) {
+        error_setg(errp, "coherent RAM monitoring does not support "
+                   "M-profile or SVE/SME CPU configurations");
+        return false;
+    }
+    return true;
+}
+
+static bool hedgehog_arm_invalidate_exclusive_ram(CPUState *cpu,
+                                                  uint64_t ram_addr,
+                                                  uint64_t size)
+{
+    CPUARMState *env = &ARM_CPU(cpu)->env;
+    uint64_t base = env->hedgehog_exclusive_ram_addr;
+    uint32_t width = env->hedgehog_exclusive_size;
+    if (env->exclusive_addr != UINT64_MAX && width && size &&
+        (ram_addr >= base ? ram_addr - base < width : base - ram_addr < size)) {
+        arm_clear_exclusive(env);
+        env->hedgehog_exclusive_size = 0;
+    }
+    return env->exclusive_addr != UINT64_MAX && env->hedgehog_exclusive_size;
 }
 
 static bool hedgehog_arm_restore_execution_state(
@@ -685,8 +722,8 @@ static bool hedgehog_arm_validate_wait_state(
     ARMCPU *arm_cpu;
 
     if (!object_dynamic_cast(OBJECT(cpu), TYPE_ARM_CPU) ||
-        !is_a64(&ARM_CPU(cpu)->env)) {
-        error_setg(errp, "ARM wait state requires AArch64 CPU state");
+        arm_feature(&ARM_CPU(cpu)->env, ARM_FEATURE_M)) {
+        error_setg(errp, "ARM wait state requires A/R-profile CPU state");
         return false;
     }
     arm_cpu = ARM_CPU(cpu);
@@ -880,9 +917,130 @@ static bool hedgehog_arm_restore_virtual_identity(CPUState *cpu,
     return true;
 }
 
+static bool hedgehog_arm_aarch32_fp_access_state(CPUState *cpu,
+                                                uint32_t values[3],
+                                                Error **errp)
+{
+    CPUARMState *env = &ARM_CPU(cpu)->env;
+
+    if (is_a64(env) || arm_feature(env, ARM_FEATURE_M)) {
+        error_setg(errp, "AArch32 FP access state requires an A/R-profile A32 CPU");
+        return false;
+    }
+    values[0] = env->cp15.nsacr;
+    values[1] = env->cp15.cpacr_el1;
+    values[2] = vfp_get_fpexc(env);
+    return true;
+}
+
+static bool hedgehog_arm_set_aarch32_nsacr(CPUState *cpu, uint32_t value,
+                                          Error **errp)
+{
+    CPUARMState *env = &ARM_CPU(cpu)->env;
+
+    if (is_a64(env) || arm_feature(env, ARM_FEATURE_M) ||
+        !arm_feature(env, ARM_FEATURE_EL3)) {
+        error_setg(errp, "NSACR setup requires an A/R-profile A32 CPU with EL3");
+        return false;
+    }
+    env->cp15.nsacr = value;
+    arm_rebuild_hflags(env);
+    return true;
+}
+
+static bool hedgehog_arm_set_security(CPUState *cpu, bool secure, Error **errp)
+{
+    CPUARMState *env = &ARM_CPU(cpu)->env;
+
+    if (is_a64(env) || arm_feature(env, ARM_FEATURE_M)) {
+        error_setg(errp, "AArch32 security state requires an A/R-profile A32 CPU");
+        return false;
+    }
+    if (secure && !arm_feature(env, ARM_FEATURE_EL3)) {
+        error_setg(errp, "secure state requires an EL3-capable CPU");
+        return false;
+    }
+    if (secure) {
+        env->cp15.scr_el3 &= ~SCR_NS;
+    } else {
+        env->cp15.scr_el3 |= SCR_NS;
+    }
+    arm_rebuild_hflags(env);
+    return true;
+}
+
+static bool hedgehog_arm_set_vector(CPUState *cpu, bool monitor,
+                                     uint32_t address, Error **errp)
+{
+    CPUARMState *env = &ARM_CPU(cpu)->env;
+
+    if (arm_feature(env, ARM_FEATURE_M)) {
+        error_setg(errp, "AArch32 vector registers require an A/R-profile CPU");
+        return false;
+    }
+    if (address & 31) {
+        error_setg(errp, "AArch32 vector base must be 32-byte aligned");
+        return false;
+    }
+    if (monitor) {
+        if (!arm_feature(env, ARM_FEATURE_EL3)) {
+            error_setg(errp, "MVBAR requires an EL3-capable CPU");
+            return false;
+        }
+        env->cp15.mvbar = address;
+    } else {
+        env->cp15.vbar_ns = address;
+        env->cp15.vbar_s = address;
+    }
+    return true;
+}
+
+static bool hedgehog_arm_aarch32_instruction_view(CPUState *cpu,
+    HedgehogAArch32InstructionView *view, Error **errp)
+{
+    CPUARMState *env = cpu_env(cpu);
+    HedgehogAArch32InstructionView result = {
+        .version = 1, .size = sizeof(result),
+        .pc = env->regs[15], .thumb = env->thumb,
+    };
+    if (is_a64(env) || arm_feature(env, ARM_FEATURE_AARCH64) ||
+        arm_feature(env, ARM_FEATURE_M) ||
+        !arm_cpu_read_instruction_ram_debug(cpu, result.bytes,
+            result.physical_address, &result.length)) {
+        error_setg(errp, "AArch32 current instruction requires native RAM "
+                   "and RAM-only executable translation");
+        return false;
+    }
+    *view = result;
+    return true;
+}
+
+static bool hedgehog_arm_aarch32_ram_word_view(CPUState *cpu, uint32_t address,
+    HedgehogAArch32RAMWordView *view, Error **errp)
+{
+    CPUARMState *env = cpu_env(cpu);
+    HedgehogAArch32RAMWordView result = {
+        .version = 1, .size = sizeof(result), .address = address,
+    };
+    if (is_a64(env) || arm_feature(env, ARM_FEATURE_AARCH64) ||
+        arm_feature(env, ARM_FEATURE_M) ||
+        !arm_cpu_read_ram_word_debug(cpu, address, result.bytes,
+                                     result.physical_address)) {
+        error_setg(errp, "AArch32 word view requires native RAM "
+                   "and RAM-only readable translation");
+        return false;
+    }
+    *view = result;
+    return true;
+}
+
 const HedgehogArchOps *hedgehog_arch_ops(void)
 {
     static const HedgehogArchOps ops = {
+        .set_aarch32_nsacr = hedgehog_arm_set_aarch32_nsacr,
+        .aarch32_fp_access_state = hedgehog_arm_aarch32_fp_access_state,
+        .set_arm_security = hedgehog_arm_set_security,
+        .set_arm_vector = hedgehog_arm_set_vector,
         .get_invalid_insn = hedgehog_arm_get_invalid_insn,
         .apply_aarch64_reset_state = hedgehog_arm_apply_aarch64_reset_state,
         .add_aarch64_cp_reg = hedgehog_arm_add_aarch64_cp_reg,
@@ -897,6 +1055,13 @@ const HedgehogArchOps *hedgehog_arch_ops(void)
         .restore_arm_generic_timers = hedgehog_arm_restore_generic_timers,
         .restore_arm_execution_state = hedgehog_arm_restore_execution_state,
         .clear_exclusive_reservation = hedgehog_arm_clear_exclusive_reservation,
+        .coherent_ram_supported = hedgehog_arm_coherent_ram_supported,
+        .record_exclusive_ram = hedgehog_arm_record_exclusive_ram,
+        .invalidate_exclusive_ram = hedgehog_arm_invalidate_exclusive_ram,
+        .aarch32_cpu_state = hedgehog_arm_aarch32_cpu_state,
+        .aarch32_instruction_view = hedgehog_arm_aarch32_instruction_view,
+        .aarch32_ram_word_view = hedgehog_arm_aarch32_ram_word_view,
+        .apply_aarch32_cpu_state = hedgehog_arm_apply_aarch32_cpu_state,
         .arm_wait_state = hedgehog_arm_wait_state,
         .validate_arm_wait_state = hedgehog_arm_validate_wait_state,
         .restore_arm_wait_configuration =

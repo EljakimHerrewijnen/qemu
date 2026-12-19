@@ -63,6 +63,8 @@ typedef struct S1Translate {
      * and will not change the state of the softmmu TLBs.
      */
     bool in_debug;
+    /* A bounded host instruction view may read page tables from RAM only. */
+    bool in_ram_debug;
     /*
      * in_at: is this AccessType_AT?
      * This is also set for debug, because at heart that is also
@@ -741,6 +743,7 @@ static bool S1_ptw_translate(CPUARMState *env, S1Translate *ptw,
             .in_ptw_idx = ptw_idx_for_stage_2(env, s2_mmu_idx),
             .in_space = s2_space,
             .in_debug = true,
+            .in_ram_debug = ptw->in_ram_debug,
             .in_prot_check = PAGE_READ,
         };
         GetPhysAddrResult s2 = { };
@@ -809,6 +812,20 @@ static bool S1_ptw_translate(CPUARMState *env, S1Translate *ptw,
     return false;
 }
 
+static void *arm_ram_debug_pointer(CPUState *cs, hwaddr address,
+                                   hwaddr size, ARMSecuritySpace space)
+{
+    MemTxAttrs attrs = { .space = space,
+                        .secure = arm_space_is_secure(space), .debug = true };
+    hwaddr xlat, length = size;
+    MemoryRegion *mr = address_space_translate(arm_addressspace(cs, attrs),
+        address, &xlat, &length, false, attrs);
+    if (!memory_region_is_ram(mr) || length < size) {
+        return NULL;
+    }
+    return (uint8_t *)memory_region_get_ram_ptr(mr) + xlat;
+}
+
 /* All loads done in the course of a page table walk go through here. */
 static uint32_t arm_ldl_ptw(CPUARMState *env, S1Translate *ptw,
                             ARMMMUFaultInfo *fi)
@@ -817,6 +834,13 @@ static uint32_t arm_ldl_ptw(CPUARMState *env, S1Translate *ptw,
     void *host = ptw->out_host;
     uint32_t data;
 
+    if (ptw->in_ram_debug && !host) {
+        host = arm_ram_debug_pointer(cs, ptw->out_phys, 4, ptw->out_space);
+        if (!host) {
+            fi->type = ARMFault_SyncExternalOnWalk;
+            return 0;
+        }
+    }
     if (likely(host)) {
         /* Page tables are in RAM, and we have the host address. */
         data = qatomic_read((uint32_t *)host);
@@ -855,6 +879,13 @@ static uint64_t arm_ldq_ptw(CPUARMState *env, S1Translate *ptw,
     void *host = ptw->out_host;
     uint64_t data;
 
+    if (ptw->in_ram_debug && !host) {
+        host = arm_ram_debug_pointer(cs, ptw->out_phys, 8, ptw->out_space);
+        if (!host) {
+            fi->type = ARMFault_SyncExternalOnWalk;
+            return 0;
+        }
+    }
     if (likely(host)) {
         /* Page tables are in RAM, and we have the host address. */
         data = qatomic_read((uint64_t *)host);
@@ -4147,4 +4178,64 @@ bool arm_cpu_translate_for_debug(CPUState *cs, vaddr addr,
         /* translation failed */
         return false;
     }
+}
+
+static bool arm_cpu_read_ram_debug(CPUState *cs, vaddr address,
+                                    uint8_t *bytes, hwaddr *physical,
+                                    uint32_t size, MMUAccessType access)
+{
+    CPUARMState *env = cpu_env(cs);
+    ARMMMUIdx idx = arm_mmu_idx(env);
+
+    for (unsigned i = 0; i < size; i++) {
+        S1Translate ptw = {
+            .in_mmu_idx = idx,
+            .in_space = arm_mmu_idx_to_security_space(env, idx),
+            .in_debug = true, .in_ram_debug = true, .in_at = true,
+            .in_prot_check = 1 << access,
+        };
+        GetPhysAddrResult result = {};
+        ARMMMUFaultInfo fault = {};
+        uint8_t *host;
+
+        if (address + i > UINT32_MAX ||
+            !get_phys_addr_gpc(env, &ptw, address + i, access,
+                              MO_8, &result, &fault)) {
+            return false;
+        }
+        physical[i] = result.f.phys_addr;
+        host = arm_ram_debug_pointer(cs, physical[i], 1, result.f.attrs.space);
+        if (!host) {
+            return false;
+        }
+        bytes[i] = qatomic_read(host);
+    }
+    return true;
+}
+
+bool arm_cpu_read_instruction_ram_debug(CPUState *cs, uint8_t bytes[4],
+                                        hwaddr physical[4], uint32_t *length)
+{
+    CPUARMState *env = cpu_env(cs);
+    vaddr pc = env->regs[15];
+    uint32_t size = env->thumb ? 2 : 4;
+
+    if (!arm_cpu_read_ram_debug(cs, pc, bytes, physical, size, MMU_INST_FETCH)) {
+        return false;
+    }
+    if (env->thumb && (lduw_le_p(bytes) >> 11) >= 0x1d) {
+        if (!arm_cpu_read_ram_debug(cs, pc + 2, bytes + 2, physical + 2,
+                                   2, MMU_INST_FETCH)) {
+            return false;
+        }
+        size = 4;
+    }
+    *length = size;
+    return true;
+}
+
+bool arm_cpu_read_ram_word_debug(CPUState *cs, uint32_t address,
+                                  uint8_t bytes[4], hwaddr physical[4])
+{
+    return arm_cpu_read_ram_debug(cs, address, bytes, physical, 4, MMU_DATA_LOAD);
 }

@@ -1104,6 +1104,15 @@ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
         }
     }
 
+    /* Route observed RAM accesses through normal softmmu helpers. The backing
+     * remains RAM, including code fetch and atomic lookup. */
+    if (is_ram && hedgehog_exec_hook_ram_access_enabled(cpu, false)) {
+        read_flags |= TLB_WATCHPOINT;
+    }
+    if (is_ram && hedgehog_exec_hook_ram_access_enabled(cpu, true)) {
+        write_flags |= TLB_WATCHPOINT;
+    }
+
     wp_flags = cpu_watchpoint_address_matches(cpu, addr_page,
                                               TARGET_PAGE_SIZE);
 
@@ -1158,6 +1167,7 @@ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
     full->xlat_offset = iotlb - addr_page;
     full->section = section;
     full->phys_addr = paddr_page;
+    full->prot = prot;
 
     /* Now calculate the new entry */
     tn.addend = addend - addr_page;
@@ -1231,6 +1241,32 @@ static inline bool tlb_hit(uint64_t tlb_addr, vaddr addr)
     return tlb_hit_page(tlb_addr, addr & TARGET_PAGE_MASK);
 }
 
+static void io_failed(CPUState *cpu, CPUTLBEntryFull *full, vaddr addr,
+    unsigned size, MMUAccessType type, int mmu_idx, MemTxResult response,
+    uintptr_t ra);
+
+/* A bus IOMMU may remove permissions after the target MMU has accepted the
+ * access. Do not treat the resulting disabled entry as a host RAM pointer. */
+static bool tlb_fill_bus_permissions(CPUState *cpu, vaddr addr,
+    MMUAccessType type, int mmu_idx, int size, bool probe, uintptr_t ra)
+{
+    CPUTLBEntryFull *full = &cpu->neg.tlb.d[mmu_idx].fulltlb[
+        tlb_index(cpu, mmu_idx, addr)];
+    int required = type == MMU_INST_FETCH ? PAGE_EXEC :
+                   type == MMU_DATA_STORE ? PAGE_WRITE : PAGE_READ;
+    if (full->prot & required) {
+        return true;
+    }
+    if (probe) {
+        return false;
+    }
+    io_failed(cpu, full, addr, size, type, mmu_idx, MEMTX_ACCESS_ERROR, ra);
+    /* A target which suppresses bus faults still cannot dereference a
+     * disabled entry. Return a host execution boundary with original state. */
+    cpu->exception_index = EXCP_INTERRUPT;
+    cpu_loop_exit_restore(cpu, ra);
+}
+
 /*
  * Note: tlb_fill_align() can trigger a resize of the TLB.
  * This means that all of the caller's prior references to the TLB table
@@ -1248,7 +1284,8 @@ static bool tlb_fill_align(CPUState *cpu, vaddr addr, MMUAccessType type,
         if (ops->tlb_fill_align(cpu, &full, addr, type, mmu_idx,
                                 memop, size, probe, ra)) {
             tlb_set_page_full(cpu, mmu_idx, addr, &full);
-            return true;
+            return tlb_fill_bus_permissions(cpu, addr, type, mmu_idx,
+                                            size, probe, ra);
         }
     } else {
         /* Legacy behaviour is alignment before paging. */
@@ -1256,7 +1293,8 @@ static bool tlb_fill_align(CPUState *cpu, vaddr addr, MMUAccessType type,
             ops->do_unaligned_access(cpu, addr, type, mmu_idx, ra);
         }
         if (ops->tlb_fill(cpu, addr, size, type, mmu_idx, probe, ra)) {
-            return true;
+            return tlb_fill_bus_permissions(cpu, addr, type, mmu_idx,
+                                            size, probe, ra);
         }
     }
     assert(probe);
@@ -1998,16 +2036,25 @@ static uint64_t int_ld_mmio_beN(CPUState *cpu, CPUTLBEntryFull *full,
         unsigned this_size;
         uint64_t val;
         MemTxResult r;
+        void *ram;
+        uint64_t physical_address;
 
         /* Read aligned pieces up to 8 bytes. */
         this_mop = ctz32(size | (int)addr | 8);
         this_size = 1 << this_mop;
         this_mop |= MO_BE;
 
+        physical_address = full->phys_addr + (addr & ~TARGET_PAGE_MASK);
+        ram = type == MMU_DATA_LOAD ? hedgehog_exec_hook_ram_pointer(cpu,
+            physical_address, this_size, false) : NULL;
         r = memory_region_dispatch_read(mr, mr_offset, &val,
                                         this_mop, full->attrs);
         if (unlikely(r != MEMTX_OK)) {
             io_failed(cpu, full, addr, this_size, type, mmu_idx, r, ra);
+        }
+        if (ram && r == MEMTX_OK) {
+            hedgehog_exec_hook_ram_access(cpu, physical_address,
+                                         ram, this_size, false);
         }
         if (this_size == 8) {
             return val;
@@ -2177,7 +2224,17 @@ static Int128 do_ld_whole_be16(CPUState *cpu, uintptr_t ra,
 /*
  * Wrapper for the above.
  */
-static uint64_t do_ld_beN(CPUState *cpu, MMULookupPageData *p,
+static void hedgehog_ram_access(CPUState *cpu, MMULookupPageData *p,
+    uint64_t size, bool write)
+{
+    if (!(p->flags & (TLB_MMIO | TLB_DISCARD_WRITE)) && p->haddr) {
+        hedgehog_exec_hook_ram_access(cpu,
+            p->full->phys_addr + (p->addr & ~TARGET_PAGE_MASK),
+            p->haddr, size, write);
+    }
+}
+
+static uint64_t do_ld_beN_impl(CPUState *cpu, MMULookupPageData *p,
                           uint64_t ret_be, int mmu_idx, MMUAccessType type,
                           MemOp mop, uintptr_t ra)
 {
@@ -2220,10 +2277,22 @@ static uint64_t do_ld_beN(CPUState *cpu, MMULookupPageData *p,
     }
 }
 
+static uint64_t do_ld_beN(CPUState *cpu, MMULookupPageData *p,
+                          uint64_t ret_be, int mmu_idx, MMUAccessType type,
+                          MemOp mop, uintptr_t ra)
+{
+    MMULookupPageData original = *p;
+    uint64_t ret = do_ld_beN_impl(cpu, p, ret_be, mmu_idx, type, mop, ra);
+    if (type == MMU_DATA_LOAD) {
+        hedgehog_ram_access(cpu, &original, original.size, false);
+    }
+    return ret;
+}
+
 /*
  * Wrapper for the above, for 8 < size < 16.
  */
-static Int128 do_ld16_beN(CPUState *cpu, MMULookupPageData *p,
+static Int128 do_ld16_beN_impl(CPUState *cpu, MMULookupPageData *p,
                           uint64_t a, int mmu_idx, MemOp mop, uintptr_t ra)
 {
     int size = p->size;
@@ -2272,13 +2341,26 @@ static Int128 do_ld16_beN(CPUState *cpu, MMULookupPageData *p,
     return int128_make128(b, a);
 }
 
+static Int128 do_ld16_beN(CPUState *cpu, MMULookupPageData *p,
+                          uint64_t a, int mmu_idx, MemOp mop, uintptr_t ra)
+{
+    MMULookupPageData original = *p;
+    Int128 ret = do_ld16_beN_impl(cpu, p, a, mmu_idx, mop, ra);
+    hedgehog_ram_access(cpu, &original, original.size, false);
+    return ret;
+}
+
 static uint8_t do_ld_1(CPUState *cpu, MMULookupPageData *p, int mmu_idx,
                        MMUAccessType type, uintptr_t ra)
 {
     if (unlikely(p->flags & TLB_MMIO)) {
         return do_ld_mmio_beN(cpu, p->full, 0, p->addr, 1, mmu_idx, type, ra);
     } else {
-        return *(uint8_t *)p->haddr;
+        uint8_t ret = *(uint8_t *)p->haddr;
+        if (type == MMU_DATA_LOAD) {
+            hedgehog_ram_access(cpu, p, 1, false);
+        }
+        return ret;
     }
 }
 
@@ -2295,6 +2377,9 @@ static uint16_t do_ld_2(CPUState *cpu, MMULookupPageData *p, int mmu_idx,
     } else {
         /* Perform the load host endian, then swap if necessary. */
         ret = load_atom_2(cpu, ra, p->haddr, memop);
+        if (type == MMU_DATA_LOAD) {
+            hedgehog_ram_access(cpu, p, 2, false);
+        }
         if (memop & MO_BSWAP) {
             ret = bswap16(ret);
         }
@@ -2315,6 +2400,9 @@ static uint32_t do_ld_4(CPUState *cpu, MMULookupPageData *p, int mmu_idx,
     } else {
         /* Perform the load host endian. */
         ret = load_atom_4(cpu, ra, p->haddr, memop);
+        if (type == MMU_DATA_LOAD) {
+            hedgehog_ram_access(cpu, p, 4, false);
+        }
         if (memop & MO_BSWAP) {
             ret = bswap32(ret);
         }
@@ -2335,6 +2423,9 @@ static uint64_t do_ld_8(CPUState *cpu, MMULookupPageData *p, int mmu_idx,
     } else {
         /* Perform the load host endian. */
         ret = load_atom_8(cpu, ra, p->haddr, memop);
+        if (type == MMU_DATA_LOAD) {
+            hedgehog_ram_access(cpu, p, 8, false);
+        }
         if (memop & MO_BSWAP) {
             ret = bswap64(ret);
         }
@@ -2443,6 +2534,7 @@ static Int128 do_ld16_mmu(CPUState *cpu, vaddr addr,
         } else {
             /* Perform the load host endian. */
             ret = load_atom_16(cpu, ra, l.page[0].haddr, l.memop);
+            hedgehog_ram_access(cpu, &l.page[0], 16, false);
             if (l.memop & MO_BSWAP) {
                 ret = bswap128(ret);
             }
@@ -2511,17 +2603,26 @@ static uint64_t int_st_mmio_leN(CPUState *cpu, CPUTLBEntryFull *full,
         MemOp this_mop;
         unsigned this_size;
         MemTxResult r;
+        void *ram;
+        uint64_t physical_address;
 
         /* Store aligned pieces up to 8 bytes. */
         this_mop = ctz32(size | (int)addr | 8);
         this_size = 1 << this_mop;
         this_mop |= MO_LE;
 
+        physical_address = full->phys_addr + (addr & ~TARGET_PAGE_MASK);
+        ram = hedgehog_exec_hook_ram_pointer(cpu, physical_address,
+                                             this_size, true);
         r = memory_region_dispatch_write(mr, mr_offset, val_le,
                                          this_mop, full->attrs);
         if (unlikely(r != MEMTX_OK)) {
             io_failed(cpu, full, addr, this_size, MMU_DATA_STORE,
                       mmu_idx, r, ra);
+        }
+        if (ram && r == MEMTX_OK) {
+            hedgehog_exec_hook_ram_access(cpu, physical_address,
+                                         ram, this_size, true);
         }
         if (this_size == 8) {
             return 0;
@@ -2577,7 +2678,7 @@ static uint64_t do_st16_mmio_leN(CPUState *cpu, CPUTLBEntryFull *full,
 /*
  * Wrapper for the above.
  */
-static uint64_t do_st_leN(CPUState *cpu, MMULookupPageData *p,
+static uint64_t do_st_leN_impl(CPUState *cpu, MMULookupPageData *p,
                           uint64_t val_le, int mmu_idx,
                           MemOp mop, uintptr_t ra)
 {
@@ -2622,10 +2723,19 @@ static uint64_t do_st_leN(CPUState *cpu, MMULookupPageData *p,
     }
 }
 
+static uint64_t do_st_leN(CPUState *cpu, MMULookupPageData *p,
+                          uint64_t val_le, int mmu_idx,
+                          MemOp mop, uintptr_t ra)
+{
+    uint64_t ret = do_st_leN_impl(cpu, p, val_le, mmu_idx, mop, ra);
+    hedgehog_ram_access(cpu, p, p->size, true);
+    return ret;
+}
+
 /*
  * Wrapper for the above, for 8 < size < 16.
  */
-static uint64_t do_st16_leN(CPUState *cpu, MMULookupPageData *p,
+static uint64_t do_st16_leN_impl(CPUState *cpu, MMULookupPageData *p,
                             Int128 val_le, int mmu_idx,
                             MemOp mop, uintptr_t ra)
 {
@@ -2674,6 +2784,15 @@ static uint64_t do_st16_leN(CPUState *cpu, MMULookupPageData *p,
     }
 }
 
+static uint64_t do_st16_leN(CPUState *cpu, MMULookupPageData *p,
+                            Int128 val_le, int mmu_idx,
+                            MemOp mop, uintptr_t ra)
+{
+    uint64_t ret = do_st16_leN_impl(cpu, p, val_le, mmu_idx, mop, ra);
+    hedgehog_ram_access(cpu, p, p->size, true);
+    return ret;
+}
+
 static void do_st_1(CPUState *cpu, MMULookupPageData *p, uint8_t val,
                     int mmu_idx, uintptr_t ra)
 {
@@ -2683,6 +2802,7 @@ static void do_st_1(CPUState *cpu, MMULookupPageData *p, uint8_t val,
         /* nothing */
     } else {
         *(uint8_t *)p->haddr = val;
+        hedgehog_ram_access(cpu, p, 1, true);
     }
 }
 
@@ -2702,6 +2822,7 @@ static void do_st_2(CPUState *cpu, MMULookupPageData *p, uint16_t val,
             val = bswap16(val);
         }
         store_atom_2(cpu, ra, p->haddr, memop, val);
+        hedgehog_ram_access(cpu, p, 2, true);
     }
 }
 
@@ -2721,6 +2842,7 @@ static void do_st_4(CPUState *cpu, MMULookupPageData *p, uint32_t val,
             val = bswap32(val);
         }
         store_atom_4(cpu, ra, p->haddr, memop, val);
+        hedgehog_ram_access(cpu, p, 4, true);
     }
 }
 
@@ -2740,6 +2862,7 @@ static void do_st_8(CPUState *cpu, MMULookupPageData *p, uint64_t val,
             val = bswap64(val);
         }
         store_atom_8(cpu, ra, p->haddr, memop, val);
+        hedgehog_ram_access(cpu, p, 8, true);
     }
 }
 
@@ -2845,6 +2968,7 @@ static void do_st16_mmu(CPUState *cpu, vaddr addr, Int128 val,
                 val = bswap128(val);
             }
             store_atom_16(cpu, ra, l.page[0].haddr, l.memop, val);
+            hedgehog_ram_access(cpu, &l.page[0], 16, true);
         }
         return;
     }
@@ -2892,6 +3016,17 @@ static void do_st16_mmu(CPUState *cpu, vaddr addr, Int128 val,
 #define ATOMIC_MMU_CLEANUP
 
 #include "atomic_common.c.inc"
+
+static void hedgehog_atomic_ram_write(CPUState *cpu, vaddr addr, MemOpIdx oi,
+    void *host, uint64_t size)
+{
+    int idx = get_mmuidx(oi);
+    CPUTLBEntryFull *full = &cpu->neg.tlb.d[idx].fulltlb[tlb_index(cpu, idx, addr)];
+    hedgehog_exec_hook_ram_access(cpu,
+        full->phys_addr + (addr & ~TARGET_PAGE_MASK), host, size, true);
+}
+#define ATOMIC_MMU_NOTIFY(host) \
+    hedgehog_atomic_ram_write(env_cpu(env), addr, oi, host, DATA_SIZE)
 
 #define DATA_SIZE 1
 #include "atomic_template.h"

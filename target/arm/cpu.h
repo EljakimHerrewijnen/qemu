@@ -507,6 +507,8 @@ typedef struct CPUArchState {
         uint32_t c15_diagnostic; /* diagnostic register */
         uint32_t c15_power_diagnostic;
         uint32_t c15_power_control; /* power control */
+        uint64_t cpuactlr; /* Implementation-defined CPU auxiliary control. */
+        uint64_t cpuectlr; /* Implementation-defined CPU extended control. */
         uint64_t dbgbvr[16]; /* breakpoint value registers */
         uint64_t dbgbcr[16]; /* breakpoint control registers */
         uint64_t dbgwvr[16]; /* watchpoint value registers */
@@ -712,6 +714,10 @@ typedef struct CPUArchState {
      * semantics of these fields are baked into the migration format.
      */
     uint64_t exclusive_high;
+
+    /* Canonical ordinary-RAM span of the current native reservation. */
+    uint64_t hedgehog_exclusive_ram_addr;
+    uint32_t hedgehog_exclusive_size;
 
     struct {
         ARMPACKey apia;
@@ -1976,6 +1982,7 @@ enum arm_cpu_mode {
 #define ARM_VFP_MVFR1   6
 #define ARM_VFP_MVFR0   7
 #define ARM_VFP_FPEXC   8
+#define FPEXC_V8_RES1   0x700
 #define ARM_VFP_FPINST  9
 #define ARM_VFP_FPINST2 10
 /* These ones are M-profile only */
@@ -2218,6 +2225,17 @@ enum arm_features {
 static inline int arm_feature(const CPUARMState *env, int feature)
 {
     return (env->features & (1ULL << feature)) != 0;
+}
+
+static inline uint32_t vfp_get_fpexc(const CPUARMState *env)
+{
+    uint32_t value = env->vfp.xregs[ARM_VFP_FPEXC];
+
+    /* Armv8 A/R-profile reserved-one fields are a read view, not state. */
+    if (arm_feature(env, ARM_FEATURE_V8) && !arm_feature(env, ARM_FEATURE_M)) {
+        value |= FPEXC_V8_RES1;
+    }
+    return value;
 }
 
 void arm_cpu_finalize_features(ARMCPU *cpu, Error **errp);

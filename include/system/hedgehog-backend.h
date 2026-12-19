@@ -177,6 +177,16 @@ typedef void (*HedgehogMMIOWriteFunc)(void *opaque, hwaddr addr,
 typedef bool (*HedgehogExecHookFunc)(HedgehogBackend *uc, vaddr pc,
                                     void *opaque);
 
+/* Inclusive, sorted, disjoint callback ranges. NULL/zero clears the filter. */
+typedef struct HedgehogExecHookRange {
+    uint64_t begin;
+    uint64_t end;
+} HedgehogExecHookRange;
+
+bool hedgehog_backend_set_exec_hook_ranges(
+    HedgehogBackend *uc, bool instruction,
+    const HedgehogExecHookRange *ranges, size_t count, Error **errp);
+
 /*
  * Observe writes to one fixed virtual-memory range without changing its
  * MemoryRegion or guest mappings.  The callback runs on the direct-run caller
@@ -550,11 +560,60 @@ bool hedgehog_backend_validate_cpu_control_state(
     HedgehogBackend *uc, const HedgehogCPUPowerState *state, Error **errp);
 void hedgehog_backend_free(HedgehogBackend *uc);
 
+typedef struct HedgehogRAMAccessEvent {
+    uint32_t version, size, cpu_index, is_write;
+    uint64_t physical_address, ram_address, length;
+} HedgehogRAMAccessEvent;
+typedef void (*HedgehogRAMAccessFunc)(void *opaque,
+    const HedgehogRAMAccessEvent *event);
+bool hedgehog_backend_set_ram_access_observer(HedgehogBackend *uc,
+    HedgehogRAMAccessFunc observer, void *opaque, Error **errp);
+
+/* Setup-bound physical views retain native RAM semantics across aliases. */
+typedef struct HedgehogIOMMUTranslation {
+    uint64_t physical_address;
+    uint64_t page_size;
+    uint32_t permissions; /* 1 read, 2 write */
+    uint32_t reserved;
+} HedgehogIOMMUTranslation;
+typedef bool (*HedgehogIOMMUTranslateFunc)(void *opaque, uint64_t address,
+    unsigned access, HedgehogIOMMUTranslation *translation);
+bool hedgehog_backend_private_address_space(HedgehogBackend *uc);
+bool hedgehog_backend_map_ram_alias(HedgehogBackend *uc, const char *name,
+    hwaddr addr, uint64_t size, HedgehogBackend *source, hwaddr source_addr,
+    Error **errp);
+bool hedgehog_backend_map_iommu(HedgehogBackend *uc, const char *identity,
+    hwaddr addr, uint64_t size, HedgehogBackend *target,
+    HedgehogIOMMUTranslateFunc translate, void *opaque, Error **errp);
+bool hedgehog_backend_invalidate_memory_view(HedgehogBackend *uc, Error **errp);
+bool hedgehog_backend_set_coherent_ram(HedgehogBackend *uc, bool enabled,
+    Error **errp);
+bool hedgehog_backend_notify_ram_write(HedgehogBackend *uc, hwaddr addr,
+    uint64_t size, Error **errp);
+bool hedgehog_backend_memory_topology(HedgehogBackend *uc,
+    uint8_t digest[32], Error **errp);
+bool hedgehog_backend_validate_exclusive_ram(HedgehogBackend *uc,
+    uint64_t ram_addr, uint32_t size, Error **errp);
+void *hedgehog_backend_ram_pointer(HedgehogBackend *uc, uint64_t address,
+    uint64_t size, bool write);
+void hedgehog_backend_record_exclusive_ram(HedgehogBackend *uc,
+    void *host, uint32_t size);
+void hedgehog_backend_native_ram_write(HedgehogBackend *uc,
+    void *host, uint64_t size);
+
 bool hedgehog_backend_map_ram(HedgehogBackend *uc, const char *name,
                              hwaddr addr, uint64_t size, Error **errp);
 bool hedgehog_backend_map_ram_ptr(HedgehogBackend *uc, const char *name,
                                  hwaddr addr, uint64_t size, void *ptr,
                                  Error **errp);
+typedef bool (*HedgehogMMIOCheckedReadFunc)(void *opaque, hwaddr address,
+    unsigned size, uint64_t *value);
+typedef bool (*HedgehogMMIOCheckedWriteFunc)(void *opaque, hwaddr address,
+    uint64_t value, unsigned size);
+bool hedgehog_backend_map_mmio_checked(HedgehogBackend *uc, const char *name,
+    hwaddr addr, uint64_t size, HedgehogMMIOCheckedReadFunc read_fn,
+    HedgehogMMIOCheckedWriteFunc write_fn, void *opaque, Error **errp);
+
 bool hedgehog_backend_map_mmio(HedgehogBackend *uc, const char *name,
                               hwaddr addr, uint64_t size,
                               HedgehogMMIOReadFunc read_fn,
@@ -628,6 +687,11 @@ bool hedgehog_backend_clear_exclusive_reservation(HedgehogBackend *uc,
 void hedgehog_backend_set_pc(HedgehogBackend *uc, vaddr addr);
 vaddr hedgehog_backend_get_pc(HedgehogBackend *uc);
 
+/* Finite native instruction budget with architectural IRQ delivery enabled. */
+HedgehogRunResult hedgehog_backend_run_interruptible(HedgehogBackend *uc,
+                                                    uint64_t max_instructions,
+                                                    int *cpu_exit);
+
 HedgehogRunResult hedgehog_backend_run(HedgehogBackend *uc,
                                      uint64_t max_instructions,
                                      int *cpu_exit);
@@ -635,6 +699,31 @@ void hedgehog_backend_stop(HedgehogBackend *uc);
 bool hedgehog_backend_set_hard_interrupt(HedgehogBackend *uc,
                                          bool asserted,
                                          Error **errp);
+
+bool hedgehog_backend_set_cpu_gpio(HedgehogBackend *uc, unsigned index,
+                                   bool asserted, Error **errp);
+
+/* Access the realized board GIC directly, independently of guest overlays. */
+bool hedgehog_backend_write_gicv3_mmio(HedgehogBackend *uc, unsigned region,
+                                      uint64_t offset, uint64_t value,
+                                      unsigned size, Error **errp);
+bool hedgehog_backend_set_gicv3_irq(HedgehogBackend *uc, unsigned intid,
+                                   bool asserted, Error **errp);
+
+/* Configure caller-supplied NSACR state before guest execution. */
+bool hedgehog_backend_set_aarch32_nsacr(HedgehogBackend *uc, uint32_t value,
+                                       Error **errp);
+/* Read native NSACR, CPACR and FPEXC without changing guest state. */
+bool hedgehog_backend_aarch32_fp_access_state(HedgehogBackend *uc,
+                                             uint32_t values[3], Error **errp);
+
+/* Select AArch32 reset security state before guest execution. */
+bool hedgehog_backend_set_arm_security(HedgehogBackend *uc, bool secure,
+                                      Error **errp);
+
+/* Configure AArch32 reset vector registers before any guest execution. */
+bool hedgehog_backend_set_arm_vector(HedgehogBackend *uc, bool monitor,
+                                     uint32_t address, Error **errp);
 
 bool hedgehog_backend_set_aarch64_reset_state(HedgehogBackend *uc,
                                               unsigned current_el,
@@ -693,6 +782,51 @@ bool hedgehog_backend_restore_arm_generic_timers(
 bool hedgehog_backend_restore_arm_execution_state(
     HedgehogBackend *uc, const HedgehogArmExecutionState *state,
     Error **errp);
+
+/*
+ * Opaque complete native AArch32 CPU checkpoint. RAM, process-global clock,
+ * and host control/event queues use their separate APIs. Callers must bind
+ * the enclosing checkpoint to the exact loaded native library/source cohort
+ * and memory topology. Tokens are not a cross-build migration format.
+ *
+ * Capture with data=NULL/capacity=0 to query the required size. All operations
+ * require the entire standalone CPU group stopped. Validation never changes
+ * live architectural state; restore also requires the captured native clock.
+ */
+bool hedgehog_backend_aarch32_cpu_state(
+    HedgehogBackend *uc, uint8_t *data, size_t capacity, size_t *size,
+    Error **errp);
+bool hedgehog_backend_validate_aarch32_cpu_state(
+    HedgehogBackend *uc, const uint8_t *data, size_t size, Error **errp);
+bool hedgehog_backend_restore_aarch32_cpu_state(
+    HedgehogBackend *uc, const uint8_t *data, size_t size, Error **errp);
+/* Current instruction only; no MMIO/page-table callback reads or CPU changes. */
+typedef struct HedgehogAArch32InstructionView {
+    uint32_t version;
+    uint32_t size;
+    uint64_t pc;
+    uint64_t physical_address[4];
+    uint32_t length;
+    uint32_t thumb;
+    uint8_t bytes[4];
+    uint32_t reserved;
+} HedgehogAArch32InstructionView;
+bool hedgehog_backend_aarch32_instruction_view(
+    HedgehogBackend *uc, HedgehogAArch32InstructionView *view, Error **errp);
+typedef struct HedgehogAArch32RAMWordView {
+    uint32_t version;
+    uint32_t size;
+    uint64_t address;
+    uint64_t physical_address[4];
+    uint8_t bytes[4];
+    uint32_t reserved;
+} HedgehogAArch32RAMWordView;
+/* One aligned virtual word with native data-read permissions, RAM only. */
+bool hedgehog_backend_aarch32_ram_word_view(
+    HedgehogBackend *uc, uint64_t address, HedgehogAArch32RAMWordView *view,
+    Error **errp);
+/* Reset only the selected stopped CPU; RAM and shared clock are untouched. */
+bool hedgehog_backend_reset_cpu(HedgehogBackend *uc, Error **errp);
 
 CPUState *hedgehog_backend_cpu(HedgehogBackend *uc);
 AddressSpace *hedgehog_backend_address_space(HedgehogBackend *uc);

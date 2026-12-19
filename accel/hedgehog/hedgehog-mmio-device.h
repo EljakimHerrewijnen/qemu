@@ -23,6 +23,9 @@ void hedgehog_mmio_device_configure(HedgehogMMIODevice *dev,
                                    HedgehogMMIOWriteFunc write_fn,
                                    void *opaque);
 
+void hedgehog_mmio_device_configure_checked(HedgehogMMIODevice *dev,
+    HedgehogMMIOCheckedReadFunc read_fn, HedgehogMMIOCheckedWriteFunc write_fn);
+
 MemoryRegion *hedgehog_mmio_device_region(HedgehogMMIODevice *dev);
 
 #endif

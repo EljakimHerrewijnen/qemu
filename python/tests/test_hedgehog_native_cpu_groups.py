@@ -394,6 +394,18 @@ h.close()
 
 def test_all_cpu_checkpoint_restores_pending_release_and_single_clock():
     run_native(SETUP + r'''
+def wait_state(cpu):
+    # Stopped maintenance may still finish on the native worker. Preserve
+    # the pending power command and never execute a guest to capture it.
+    deadline = time.monotonic() + 2
+    while True:
+        try:
+            return cpu.qemu_arm_wait_state()
+        except HedgehogError as error:
+            if ('ARM wait state has pending CPU reset or queued work' not in str(error)
+                    or time.monotonic() >= deadline):
+                raise
+            time.sleep(0.001)
 h = create(2)
 h.mem_map(0, 4096)
 h.mem_write(0, struct.pack('<I', 0xd503207f))
@@ -403,7 +415,7 @@ clock = h.qemu_deterministic_clock_state()
 ram = h.mem_read(0, 4096)
 saved = []
 for cpu in h.cpus:
-    record = {'wait': cpu.qemu_arm_wait_state(),
+    record = {'wait': wait_state(cpu),
               'diagnostics': cpu.qemu_arm_diagnostics(),
               'control': cpu.qemu_cpu_power_state(), 'pc': cpu.qemu_get_pc(),
               'x0': cpu.reg_read(0, size=8)}

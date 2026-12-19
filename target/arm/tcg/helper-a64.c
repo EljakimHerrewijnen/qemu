@@ -834,6 +834,19 @@ void HELPER(dc_zva)(CPUARMState *env, uint64_t vaddr_in)
     set_helper_retaddr(ra);
     memset(mem, 0, blocklen);
     clear_helper_retaddr();
+#ifndef CONFIG_USER_ONLY
+    if (hedgehog_exec_hook_ram_access_enabled(env_cpu(env), true)) {
+        void *host = NULL;
+        CPUTLBEntryFull *full;
+        probe_access_full(env, vaddr, blocklen, MMU_DATA_STORE, mmu_idx,
+                          true, &host, &full, 0);
+        if (host == mem) {
+            hedgehog_exec_hook_ram_access(env_cpu(env),
+                full->phys_addr + (vaddr & ~TARGET_PAGE_MASK),
+                mem, blocklen, true);
+        }
+    }
+#endif
 }
 
 void HELPER(arm_unaligned_access)(CPUARMState *env, uint64_t addr,

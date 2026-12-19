@@ -1993,6 +1993,17 @@ static void arm_cpu_realizefn(DeviceState *dev, Error **errp)
         return;
     }
 
+    /*
+     * Armv8 A/R-profile CPUs have no vfp-d32 property. Disabling FP and
+     * Neon together also removes the register bank, so do not retain
+     * its fixed D32 default here.
+     */
+    if (arm_feature(env, ARM_FEATURE_V8) &&
+        !arm_feature(env, ARM_FEATURE_M) &&
+        !cpu->has_vfp && !cpu->has_neon) {
+        cpu->has_vfp_d32 = false;
+    }
+
     if (cpu->has_vfp_d32 != cpu->has_neon) {
         error_setg(errp, "ARM CPUs must have both VFP-D32 and Neon or neither");
         return;

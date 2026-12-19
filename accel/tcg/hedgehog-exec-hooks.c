@@ -7,6 +7,8 @@
 #include "qemu/osdep.h"
 
 #include "hw/core/cpu.h"
+#include "system/ramblock.h"
+#include "qapi/error.h"
 #include "system/hedgehog-exec-hooks.h"
 
 typedef struct HedgehogExecHookEntry {
@@ -18,6 +20,8 @@ typedef struct HedgehogExecHookEntry {
     void *tb_opaque;
     HedgehogExecHookFunc insn_hook;
     void *insn_opaque;
+    HedgehogExecHookRange *ranges[2];
+    size_t range_count[2];
     HedgehogInvalidInsnHookFunc invalid_insn_hook;
     void *invalid_insn_opaque;
     HedgehogInvalidInsnInfoFunc invalid_insn_info;
@@ -33,6 +37,9 @@ typedef struct HedgehogExecHookEntry {
     void *instruction_marker_filter_opaque;
     bool direct_run_active;
     bool cpu_work_active;
+    bool coherent_ram;
+    HedgehogRAMAccessFunc ram_access_observer;
+    void *ram_access_opaque;
 } HedgehogExecHookEntry;
 
 static GHashTable *hedgehog_cpu_hooks;
@@ -103,6 +110,8 @@ void hedgehog_exec_hook_unregister_backend(CPUState *cpu)
     if (entry) {
         g_hash_table_remove(hedgehog_cpu_hooks, cpu);
         g_hash_table_remove(hedgehog_backend_hooks, entry->uc);
+        g_free(entry->ranges[0]);
+        g_free(entry->ranges[1]);
         g_free(entry);
     }
 
@@ -352,6 +361,25 @@ void hedgehog_exec_hook_set_tb(HedgehogBackend *uc,
     g_mutex_unlock(&hedgehog_hooks_lock);
 }
 
+bool hedgehog_exec_hook_block_observation_active(CPUState *cpu)
+{
+    HedgehogExecHookEntry *entry;
+    bool active = false;
+
+    if (!cpu) {
+        return false;
+    }
+    hedgehog_exec_hooks_ensure_init();
+    g_mutex_lock(&hedgehog_hooks_lock);
+    entry = g_hash_table_lookup(hedgehog_cpu_hooks, cpu);
+    if (entry) {
+        /* Unobserved TBs can jump into an observed range. */
+        active = entry->tb_hook != NULL;
+    }
+    g_mutex_unlock(&hedgehog_hooks_lock);
+    return active;
+}
+
 void hedgehog_exec_hook_set_insn(HedgehogBackend *uc,
                                 HedgehogExecHookFunc hook_fn,
                                 void *opaque)
@@ -372,6 +400,44 @@ void hedgehog_exec_hook_set_insn(HedgehogBackend *uc,
     }
 
     g_mutex_unlock(&hedgehog_hooks_lock);
+}
+
+bool hedgehog_exec_hook_set_ranges(HedgehogBackend *uc, bool instruction,
+                                    const HedgehogExecHookRange *ranges,
+                                    size_t count, Error **errp)
+{
+    HedgehogExecHookEntry *entry;
+    HedgehogExecHookRange *copy = NULL;
+    size_t i;
+
+    if ((!ranges && count) || count > SIZE_MAX / sizeof(*ranges)) {
+        error_setg(errp, "invalid execution-hook range array");
+        return false;
+    }
+    for (i = 0; i < count; i++) {
+        if (ranges[i].begin > ranges[i].end ||
+            (i && ranges[i - 1].end >= ranges[i].begin)) {
+            error_setg(errp, "execution-hook ranges must be sorted and disjoint");
+            return false;
+        }
+    }
+    if (count) {
+        copy = g_memdup2(ranges, count * sizeof(*ranges));
+    }
+    hedgehog_exec_hooks_ensure_init();
+    g_mutex_lock(&hedgehog_hooks_lock);
+    entry = g_hash_table_lookup(hedgehog_backend_hooks, uc);
+    if (entry) {
+        g_free(entry->ranges[instruction]);
+        entry->ranges[instruction] = copy;
+        entry->range_count[instruction] = count;
+    }
+    g_mutex_unlock(&hedgehog_hooks_lock);
+    if (!entry) {
+        g_free(copy);
+        error_setg(errp, "execution-hook backend is not registered");
+    }
+    return entry != NULL;
 }
 
 void hedgehog_exec_hook_set_invalid_insn(
@@ -565,6 +631,29 @@ void hedgehog_exec_hook_cpu_wait(
     }
 }
 
+static bool hedgehog_exec_hook_range_matches(const HedgehogExecHookEntry *entry,
+                                             bool instruction, uint64_t pc)
+{
+    const HedgehogExecHookRange *ranges = entry->ranges[instruction];
+    size_t low = 0, high = entry->range_count[instruction];
+
+    if (!high) {
+        return true;
+    }
+    while (low < high) {
+        size_t mid = low + (high - low) / 2;
+
+        if (pc < ranges[mid].begin) {
+            high = mid;
+        } else if (pc > ranges[mid].end) {
+            low = mid + 1;
+        } else {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool hedgehog_exec_hook_dispatch(CPUState *cpu, vaddr pc, bool insn_hook)
 {
     HedgehogExecHookEntry *entry;
@@ -578,7 +667,7 @@ static bool hedgehog_exec_hook_dispatch(CPUState *cpu, vaddr pc, bool insn_hook)
     g_mutex_lock(&hedgehog_hooks_lock);
 
     entry = g_hash_table_lookup(hedgehog_cpu_hooks, cpu);
-    if (entry) {
+    if (entry && hedgehog_exec_hook_range_matches(entry, insn_hook, pc)) {
         uc = entry->uc;
         stop_fn = entry->stop_fn;
         stop_opaque = entry->stop_opaque;
@@ -715,4 +804,107 @@ bool hedgehog_exec_hook_tb_enter(CPUState *cpu, vaddr pc)
 bool hedgehog_exec_hook_insn(CPUState *cpu, vaddr pc)
 {
     return hedgehog_exec_hook_dispatch(cpu, pc, true);
+}
+
+void hedgehog_exec_hook_set_coherent_ram(CPUState *cpu, bool enabled)
+{
+    HedgehogExecHookEntry *entry;
+    hedgehog_exec_hooks_ensure_init();
+    g_mutex_lock(&hedgehog_hooks_lock);
+    entry = g_hash_table_lookup(hedgehog_cpu_hooks, cpu);
+    if (entry) {
+        entry->coherent_ram = enabled;
+    }
+    g_mutex_unlock(&hedgehog_hooks_lock);
+}
+
+bool hedgehog_exec_hook_ram_access_enabled(CPUState *cpu, bool write)
+{
+    HedgehogExecHookEntry *entry;
+    bool enabled;
+    hedgehog_exec_hooks_ensure_init();
+    g_mutex_lock(&hedgehog_hooks_lock);
+    entry = g_hash_table_lookup(hedgehog_cpu_hooks, cpu);
+    enabled = entry && ((write && entry->coherent_ram) ||
+                        entry->ram_access_observer);
+    g_mutex_unlock(&hedgehog_hooks_lock);
+    return enabled;
+}
+
+void hedgehog_exec_hook_set_ram_access_observer(CPUState *cpu,
+    HedgehogRAMAccessFunc observer, void *opaque)
+{
+    HedgehogExecHookEntry *entry;
+    hedgehog_exec_hooks_ensure_init();
+    g_mutex_lock(&hedgehog_hooks_lock);
+    entry = g_hash_table_lookup(hedgehog_cpu_hooks, cpu);
+    if (entry) {
+        entry->ram_access_observer = observer;
+        entry->ram_access_opaque = opaque;
+    }
+    g_mutex_unlock(&hedgehog_hooks_lock);
+}
+
+void hedgehog_exec_hook_record_exclusive_ram(CPUState *cpu, void *host,
+    uint32_t size)
+{
+    HedgehogBackend *uc = NULL;
+    HedgehogExecHookEntry *entry;
+    hedgehog_exec_hooks_ensure_init();
+    g_mutex_lock(&hedgehog_hooks_lock);
+    entry = g_hash_table_lookup(hedgehog_cpu_hooks, cpu);
+    if (entry && entry->coherent_ram) {
+        uc = entry->uc;
+    }
+    g_mutex_unlock(&hedgehog_hooks_lock);
+    if (uc) {
+        hedgehog_backend_record_exclusive_ram(uc, host, size);
+    }
+}
+
+void hedgehog_exec_hook_ram_access(CPUState *cpu, uint64_t physical_address,
+    void *host, uint64_t size, bool write)
+{
+    HedgehogExecHookEntry *entry;
+    HedgehogBackend *uc = NULL;
+    HedgehogRAMAccessFunc observer = NULL;
+    void *opaque = NULL;
+    bool coherent = false;
+    hedgehog_exec_hooks_ensure_init();
+    g_mutex_lock(&hedgehog_hooks_lock);
+    entry = g_hash_table_lookup(hedgehog_cpu_hooks, cpu);
+    if (entry) {
+        uc = entry->uc;
+        coherent = entry->coherent_ram;
+        observer = entry->ram_access_observer;
+        opaque = entry->ram_access_opaque;
+    }
+    g_mutex_unlock(&hedgehog_hooks_lock);
+    if (uc && coherent && write) {
+        hedgehog_backend_native_ram_write(uc, host, size);
+    }
+    if (uc && observer && host) {
+        HedgehogRAMAccessEvent event = {
+            .version = 1, .size = sizeof(event),
+            .cpu_index = cpu->cpu_index, .is_write = write,
+            .physical_address = physical_address,
+            .ram_address = qemu_ram_addr_from_host_nofail(host), .length = size,
+        };
+        observer(opaque, &event);
+    }
+}
+
+void *hedgehog_exec_hook_ram_pointer(CPUState *cpu, uint64_t address,
+    uint64_t size, bool write)
+{
+    HedgehogBackend *uc = NULL;
+    HedgehogExecHookEntry *entry;
+    hedgehog_exec_hooks_ensure_init();
+    g_mutex_lock(&hedgehog_hooks_lock);
+    entry = g_hash_table_lookup(hedgehog_cpu_hooks, cpu);
+    if (entry && (entry->coherent_ram || entry->ram_access_observer)) {
+        uc = entry->uc;
+    }
+    g_mutex_unlock(&hedgehog_hooks_lock);
+    return uc ? hedgehog_backend_ram_pointer(uc, address, size, write) : NULL;
 }

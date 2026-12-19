@@ -11,6 +11,11 @@
 #include "system/hedgehog-backend.h"
 
 typedef struct HedgehogArchOps {
+    bool (*set_aarch32_nsacr)(CPUState *cpu, uint32_t value, Error **errp);
+    bool (*aarch32_fp_access_state)(CPUState *cpu, uint32_t values[3],
+                                    Error **errp);
+    bool (*set_arm_security)(CPUState *cpu, bool secure, Error **errp);
+    bool (*set_arm_vector)(CPUState *cpu, bool monitor, uint32_t address, Error **errp);
     bool (*get_invalid_insn)(CPUState *cpu, int exception_index,
                              HedgehogInvalidInsnInfo *info);
     bool (*apply_aarch64_reset_state)(CPUState *cpu, unsigned current_el,
@@ -45,6 +50,22 @@ typedef struct HedgehogArchOps {
         CPUState *cpu, const HedgehogArmExecutionState *state,
         Error **errp);
     bool (*clear_exclusive_reservation)(CPUState *cpu, Error **errp);
+    bool (*coherent_ram_supported)(CPUState *cpu, Error **errp);
+    void (*record_exclusive_ram)(CPUState *cpu, uint64_t ram_addr,
+                                 uint32_t size);
+    bool (*invalidate_exclusive_ram)(CPUState *cpu, uint64_t ram_addr,
+                                     uint64_t size);
+    bool (*aarch32_cpu_state)(CPUState *cpu, uint8_t *data, size_t capacity,
+                              size_t *size, Error **errp);
+    bool (*aarch32_instruction_view)(CPUState *cpu,
+                                     HedgehogAArch32InstructionView *view,
+                                     Error **errp);
+    bool (*aarch32_ram_word_view)(CPUState *cpu, uint32_t address,
+                                  HedgehogAArch32RAMWordView *view,
+                                  Error **errp);
+    bool (*apply_aarch32_cpu_state)(HedgehogBackend *backend, CPUState *cpu,
+                                    const uint8_t *data, size_t size,
+                                    bool restore, Error **errp);
     bool (*arm_wait_state)(CPUState *cpu, HedgehogArmWaitState *state,
                            Error **errp);
     bool (*validate_arm_wait_state)(CPUState *cpu,
@@ -68,5 +89,13 @@ typedef struct HedgehogArchOps {
 } HedgehogArchOps;
 
 const HedgehogArchOps *hedgehog_arch_ops(void);
+
+bool hedgehog_arm_aarch32_cpu_state(CPUState *cpu, uint8_t *data,
+                                    size_t capacity, size_t *size,
+                                    Error **errp);
+bool hedgehog_arm_apply_aarch32_cpu_state(HedgehogBackend *backend,
+                                          CPUState *cpu, const uint8_t *data,
+                                          size_t size, bool restore,
+                                          Error **errp);
 
 #endif

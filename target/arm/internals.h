@@ -1587,6 +1587,10 @@ void arm_log_exception(CPUState *cs);
 /* Implementation of SysemuCPUOps::translate_for_debug */
 bool arm_cpu_translate_for_debug(CPUState *cs, vaddr addr,
                                  TranslateForDebugResult *result);
+bool arm_cpu_read_instruction_ram_debug(CPUState *cs, uint8_t bytes[4],
+                                        hwaddr physical[4], uint32_t *length);
+bool arm_cpu_read_ram_word_debug(CPUState *cs, uint32_t address,
+                                  uint8_t bytes[4], hwaddr physical[4]);
 
 #endif /* !CONFIG_USER_ONLY */
 

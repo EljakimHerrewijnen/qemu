@@ -20,6 +20,8 @@ struct HedgehogMMIODevice {
     HedgehogMMIOReadFunc read_fn;
     HedgehogMMIOWriteFunc write_fn;
     void *opaque;
+    HedgehogMMIOCheckedReadFunc checked_read;
+    HedgehogMMIOCheckedWriteFunc checked_write;
 };
 
 static uint64_t hedgehog_mmio_device_read(void *opaque,
@@ -47,9 +49,40 @@ static void hedgehog_mmio_device_write(void *opaque,
     }
 }
 
+static MemTxResult hedgehog_mmio_checked_read(void *opaque, hwaddr address,
+    uint64_t *value, unsigned size, MemTxAttrs attrs)
+{
+    HedgehogMMIODevice *s = HEDGEHOG_MMIO_DEVICE(opaque);
+    if (s->checked_read) {
+        return s->checked_read(s->opaque, address, size, value)
+            ? MEMTX_OK : MEMTX_ERROR;
+    }
+    *value = hedgehog_mmio_device_read(opaque, address, size);
+    return MEMTX_OK;
+}
+
+static MemTxResult hedgehog_mmio_checked_write(void *opaque, hwaddr address,
+    uint64_t value, unsigned size, MemTxAttrs attrs)
+{
+    HedgehogMMIODevice *s = HEDGEHOG_MMIO_DEVICE(opaque);
+    if (s->checked_write) {
+        return s->checked_write(s->opaque, address, value, size)
+            ? MEMTX_OK : MEMTX_ERROR;
+    }
+    hedgehog_mmio_device_write(opaque, address, value, size);
+    return MEMTX_OK;
+}
+
+void hedgehog_mmio_device_configure_checked(HedgehogMMIODevice *dev,
+    HedgehogMMIOCheckedReadFunc read_fn, HedgehogMMIOCheckedWriteFunc write_fn)
+{
+    dev->checked_read = read_fn;
+    dev->checked_write = write_fn;
+}
+
 static const MemoryRegionOps hedgehog_mmio_device_ops = {
-    .read = hedgehog_mmio_device_read,
-    .write = hedgehog_mmio_device_write,
+    .read_with_attrs = hedgehog_mmio_checked_read,
+    .write_with_attrs = hedgehog_mmio_checked_write,
     .endianness = DEVICE_NATIVE_ENDIAN,
     .valid.min_access_size = 1,
     .valid.max_access_size = 8,

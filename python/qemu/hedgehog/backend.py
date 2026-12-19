@@ -30,6 +30,11 @@ from .constants import HEDGEHOG_ERR_ARG, HEDGEHOG_ERR_RESOURCE
 from .errors import HedgehogError
 
 ExecHookCallback = Callable[[int], bool]
+
+
+class _ExecHookRange(ctypes.Structure):
+    _fields_ = [('begin', ctypes.c_uint64), ('end', ctypes.c_uint64)]
+
 InvalidHookCallback = Callable[[int, int, int, int], bool]
 InvalidInsnHookCallback = Callable[[int, bytes, int, int, int], Tuple[int, int]]
 MMIOReadCallback = Callable[[int, int], int]
@@ -131,7 +136,7 @@ def _cpu_configuration_argument(
         raise HedgehogError(HEDGEHOG_ERR_ARG, 'cpu_configs must be a sequence of configurations')
     result: List[Dict[str, object]] = []
     for config in configurations:
-        if len(result) >= 256 or not isinstance(config, Mapping) or set(config) - {'cpu_type', 'properties'}:
+        if len(result) >= 256 or not isinstance(config, Mapping) or set(config) - {'cpu_type', 'properties', 'address_space'}:
             raise HedgehogError(HEDGEHOG_ERR_ARG, 'invalid CPU configuration array')
         selected = config.get('cpu_type', cpu_type)
         properties = config.get('properties', {})
@@ -146,7 +151,13 @@ def _cpu_configuration_argument(
             if '\0' in text:
                 raise HedgehogError(HEDGEHOG_ERR_ARG, 'CPU property contains a NUL')
             normalized[key] = text
-        result.append({'cpu_type': selected, 'properties': normalized})
+        space = config.get('address_space', 'shared')
+        if space not in ('shared', 'private'):
+            raise HedgehogError(HEDGEHOG_ERR_ARG, 'address_space must be shared or private')
+        entry: Dict[str, object] = {'cpu_type': selected, 'properties': normalized}
+        if 'address_space' in config:
+            entry['address_space'] = space
+        result.append(entry)
     if not result:
         raise HedgehogError(HEDGEHOG_ERR_ARG, 'CPU configuration array cannot be empty')
     return result
@@ -407,6 +418,25 @@ class _ArmExecutionState(ctypes.Structure):
     ]
 
 
+class _AArch32InstructionView(ctypes.Structure):
+    _fields_ = [
+        ('version', ctypes.c_uint32), ('size', ctypes.c_uint32),
+        ('pc', ctypes.c_uint64),
+        ('physical_address', ctypes.c_uint64 * 4),
+        ('length', ctypes.c_uint32), ('thumb', ctypes.c_uint32),
+        ('bytes', ctypes.c_uint8 * 4), ('reserved', ctypes.c_uint32),
+    ]
+
+
+class _AArch32RAMWordView(ctypes.Structure):
+    _fields_ = [
+        ('version', ctypes.c_uint32), ('size', ctypes.c_uint32),
+        ('address', ctypes.c_uint64),
+        ('physical_address', ctypes.c_uint64 * 4),
+        ('bytes', ctypes.c_uint8 * 4), ('reserved', ctypes.c_uint32),
+    ]
+
+
 class _ArmWaitState(ctypes.Structure):
     _fields_ = [
         ('version', ctypes.c_uint32),
@@ -584,6 +614,29 @@ def _observer_state_argument(state, cpu_count):
     return header, cores, pending
 
 
+class _IOMMUTranslation(ctypes.Structure):
+    _fields_ = [('physical_address', ctypes.c_uint64),
+                ('page_size', ctypes.c_uint64),
+                ('permissions', ctypes.c_uint32), ('reserved', ctypes.c_uint32)]
+
+
+class _RAMAccessEvent(ctypes.Structure):
+    _fields_ = [('version', ctypes.c_uint32), ('size', ctypes.c_uint32),
+                ('cpu_index', ctypes.c_uint32), ('is_write', ctypes.c_uint32),
+                ('physical_address', ctypes.c_uint64),
+                ('ram_address', ctypes.c_uint64), ('length', ctypes.c_uint64)]
+
+
+_IOMMU_TRANSLATE_BRIDGE = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p,
+    ctypes.c_uint64, ctypes.c_uint, ctypes.POINTER(_IOMMUTranslation))
+_CHECKED_MMIO_READ_BRIDGE = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p,
+    ctypes.c_uint64, ctypes.c_uint, ctypes.POINTER(ctypes.c_uint64))
+_CHECKED_MMIO_WRITE_BRIDGE = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p,
+    ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint)
+_RAM_ACCESS_BRIDGE = ctypes.CFUNCTYPE(None, ctypes.c_void_p,
+    ctypes.POINTER(_RAMAccessEvent))
+
+
 @runtime_checkable
 class BackendProtocol(Protocol):
     """
@@ -600,6 +653,36 @@ class BackendProtocol(Protocol):
 
     def map_ram_ptr(self, name: str, addr: int, size: int, ptr: int) -> bool:
         """Map RAM backed by caller-owned host memory."""
+        ...
+
+    def private_address_space(self) -> bool:
+        """Whether this CPU owns a distinct physical root."""
+        ...
+
+    def map_ram_alias(self, name: str, addr: int, size: int,
+                      source: 'BackendProtocol', source_addr: int) -> bool:
+        ...
+
+    def map_iommu(self, identity: str, addr: int, size: int,
+                  target: 'BackendProtocol', translate: Callable) -> bool:
+        ...
+
+    def invalidate_memory_view(self) -> bool:
+        ...
+
+    def set_coherent_ram(self, enabled: bool) -> bool:
+        ...
+
+    def notify_ram_write(self, addr: int, size: int) -> bool:
+        ...
+
+    def memory_topology(self) -> bytes:
+        ...
+
+    def ram_access_observer_errors(self) -> Tuple[str, ...]:
+        ...
+
+    def set_ram_access_observer(self, observer: Callable) -> bool:
         ...
 
     def map_mmio(
@@ -639,6 +722,11 @@ class BackendProtocol(Protocol):
 
     def set_insn_hook(self, callback: Optional[ExecHookCallback]) -> None:
         """Set or clear instruction callback."""
+        ...
+
+    def set_exec_hook_ranges(self, instruction: bool,
+                             ranges: Tuple[Tuple[int, int], ...]) -> bool:
+        """Optionally filter native callbacks; Python still validates ranges."""
         ...
 
     def set_instruction_markers(
@@ -716,6 +804,38 @@ class BackendProtocol(Protocol):
 
     def run(self, max_instructions: int) -> Tuple[int, int]:
         """Run backend, returning (run_result, cpu_exit)."""
+        ...
+
+    def run_interruptible(self, max_instructions: int) -> Tuple[int, int]:
+        """Run a finite budget with architectural IRQ delivery enabled."""
+        ...
+
+    def set_aarch32_nsacr(self, value: int) -> None:
+        """Supply explicit architectural NSACR state before execution."""
+        ...
+
+    def aarch32_fp_access_state(self) -> Dict[str, int]:
+        """Read native NSACR/CPACR/FPEXC without mutation."""
+        ...
+
+    def set_arm_security(self, secure: bool) -> bool:
+        """Select AArch32 startup security state."""
+        ...
+
+    def set_arm_vector(self, monitor: bool, address: int) -> bool:
+        """Configure AArch32 VBAR or MVBAR before execution."""
+        ...
+
+    def set_cpu_gpio(self, index: int, asserted: bool) -> bool:
+        """Drive an exposed native CPU GPIO input."""
+        ...
+
+    def write_gicv3_mmio(self, region: int, offset: int, value: int, size: int) -> bool:
+        """Write a realized generic GICv3 region without guest overlays."""
+        ...
+
+    def set_gicv3_irq(self, intid: int, asserted: bool) -> bool:
+        """Drive an exposed generic GICv3 IRQ input."""
         ...
 
     def stop(self) -> None:
@@ -874,6 +994,38 @@ class BackendProtocol(Protocol):
         """Restore captured AArch64 EL1/EL2/EL3 translation state."""
         ...
 
+    def aarch32_cpu_state(self) -> bytes:
+        """Capture a complete opaque native AArch32 checkpoint while stopped."""
+        ...
+
+    def validate_aarch32_cpu_state(self, state: bytes) -> bool:
+        """Validate without changing live native architectural state."""
+        ...
+
+    def aarch32_cpu_state_view(self, state: bytes) -> Dict[str, object]:
+        """Inspect validated snapshot fields without restoring historical state."""
+        ...
+
+    def aarch32_cpu_state_diagnostics(self, state: bytes) -> Dict[str, object]:
+        """Read native-validated active/banked A32 and exact CP15 fault fields."""
+        ...
+
+    def aarch32_instruction_view(self) -> Dict[str, object]:
+        """Read only the current native instruction from translated RAM."""
+        ...
+
+    def aarch32_ram_word_view(self, address: int) -> Dict[str, object]:
+        """Read one virtual word through the stopped native CPU's translation."""
+        ...
+
+    def restore_aarch32_cpu_state(self, state: bytes) -> bool:
+        """Restore at the captured clock after enclosing identity admission."""
+        ...
+
+    def reset_cpu(self) -> bool:
+        """Reset the selected CPU with its whole standalone group stopped."""
+        ...
+
     def arm_wait_state(self) -> Dict[str, int]:
         """Capture quiescent native ARM wait/event/power and timer state."""
         ...
@@ -931,6 +1083,9 @@ class NativeBackend:
         self._handle = ctypes.c_void_p(backend_handle)
         self._closed = False
         self._cpu_index = 0
+        self._memory_bridges: List[object] = []
+        self._memory_callback_errors: List[BaseException] = []
+        self._memory_observer_errors: List[BaseException] = []
         self._group_owner: Optional[NativeBackend] = None
         self._cpu_views: Dict[int, NativeBackend] = {0: self}
         identity = getattr(lib, '_hedgehog_native_identity', None)
@@ -938,6 +1093,7 @@ class NativeBackend:
 
         self._tb_hook_bridge: Optional[object] = None
         self._insn_hook_bridge: Optional[object] = None
+        self._exec_hook_slots: Dict[str, List[Optional[ExecHookCallback]]] = {}
         self._instruction_marker_hook_bridge: Optional[object] = None
         self._write_watchpoint_hook_bridge: Optional[object] = None
         self._invalid_insn_hook_bridge: Optional[object] = None
@@ -960,6 +1116,8 @@ class NativeBackend:
         serial_backends: Optional[Dict[int, str]] = None,
         deterministic_clock: Optional[Mapping[str, int]] = None,
         cpu_configs: Optional[Iterable[Mapping[str, object]]] = None,
+        *,
+        native_selection: Optional[NativeLibrarySelection] = None,
     ) -> 'NativeBackend':
         """
         Create and initialize a backend instance.
@@ -968,6 +1126,12 @@ class NativeBackend:
 
         if not cpu_type:
             raise HedgehogError(HEDGEHOG_ERR_ARG, 'cpu_type is required')
+
+        if native_selection is not None:
+            if not isinstance(native_selection, NativeLibrarySelection):
+                raise HedgehogError(HEDGEHOG_ERR_ARG, 'invalid native_selection')
+            if library_path is not None:
+                raise HedgehogError(HEDGEHOG_ERR_ARG, 'native_selection excludes library_path')
 
         configs = _cpu_configuration_argument(cpu_configs, cpu_type)
         if configs is not None and machine_type not in (None, 'none'):
@@ -991,7 +1155,10 @@ class NativeBackend:
                     _NATIVE_BACKEND_SINGLETON_ERROR,
                 )
 
-            lib = _load_native_library(library_path)
+            lib = (
+                _load_native_library(library_path) if native_selection is None
+                else native_selection._validated_library()
+            )
             _configure_library_api(lib)
             if configs is not None and not hasattr(lib, 'hedgehog_backend_new_cpus'):
                 raise HedgehogError(HEDGEHOG_ERR_RESOURCE,
@@ -1254,6 +1421,9 @@ class NativeBackend:
         self._lib.hedgehog_backend_set_insn_hook(self._handle, None, None)
         self._lib.hedgehog_backend_set_invalid_insn_hook(self._handle, None, None)
         self._lib.hedgehog_backend_set_invalid_mem_hook(self._handle, None, None)
+        for slot in self._exec_hook_slots.values():
+            slot[0] = None
+        self._exec_hook_slots.clear()
         self._tb_hook_bridge = None
         self._insn_hook_bridge = None
         # Instruction markers are setup-only. A live native backend may still
@@ -1290,6 +1460,101 @@ class NativeBackend:
         if self._closed:
             raise HedgehogError(HEDGEHOG_ERR_RESOURCE, _NATIVE_BACKEND_CLOSED_ERROR)
 
+    def _memory_callback_failed(self, error: BaseException) -> None:
+        owner = self._group_owner or self
+        if not owner._memory_callback_errors:
+            owner._memory_callback_errors.append(error)
+        index = owner.current_cpu_index()
+        active = self._lib.hedgehog_backend_cpu_view(owner._handle, index) if index is not None else self._handle
+        self._lib.hedgehog_backend_stop(active)
+
+    def _raise_memory_callback_error(self) -> None:
+        errors = (self._group_owner or self)._memory_callback_errors
+        if errors:
+            error = errors[0]
+            errors.clear()
+            raise error
+
+    def ram_access_observer_errors(self) -> Tuple[str, ...]:
+        return tuple(str(error) for error in (self._group_owner or self)._memory_observer_errors)
+
+    def private_address_space(self) -> bool:
+        self._ensure_open()
+        query = getattr(self._lib, 'hedgehog_backend_private_address_space', None)
+        return bool(query(self._handle)) if query else self._group_owner is None
+
+    def map_ram_alias(self, name: str, addr: int, size: int,
+                      source: BackendProtocol, source_addr: int) -> bool:
+        if not isinstance(source, NativeBackend) or source._lib is not self._lib:
+            raise HedgehogError(HEDGEHOG_ERR_ARG, 'RAM alias source must use the same native library')
+        source._ensure_open()
+        self._state_operation('map_ram_alias', name.encode('ascii'), addr, size,
+                              source._handle, source_addr)
+        return True
+
+    def map_iommu(self, identity: str, addr: int, size: int,
+                  target: BackendProtocol, translate: Callable) -> bool:
+        if not isinstance(target, NativeBackend) or target._lib is not self._lib:
+            raise HedgehogError(HEDGEHOG_ERR_ARG, 'IOMMU target must use the same native library')
+        target._ensure_open()
+
+        def bridge(_opaque: int, address: int, access: int, result) -> bool:
+            try:
+                value = translate(int(address), int(access))
+                if value is None:
+                    return False
+                if (type(value) is not tuple or len(value) != 3 or
+                        any(type(item) is not int for item in value)):
+                    raise ValueError('translation must be (physical_page, page_size, permissions) or None')
+                physical, page_size, permissions = value
+                if not (0 <= physical < 1 << 64 and 4096 <= page_size < 1 << 64
+                        and page_size & (page_size - 1) == 0
+                        and physical & (page_size - 1) == 0 and 1 <= permissions <= 3):
+                    raise ValueError('invalid native IOMMU translation')
+                result[0] = _IOMMUTranslation(physical, page_size, permissions, 0)
+                return True
+            except BaseException as error:
+                self._memory_callback_failed(error)
+                return False
+
+        callback = _IOMMU_TRANSLATE_BRIDGE(bridge)
+        self._state_operation('map_iommu', identity.encode('utf-8'), addr, size,
+                              target._handle, ctypes.cast(callback, ctypes.c_void_p), None)
+        (self._group_owner or self)._memory_bridges.append(callback)
+        return True
+
+    def invalidate_memory_view(self) -> bool:
+        self._state_operation('invalidate_memory_view')
+        return True
+
+    def set_coherent_ram(self, enabled: bool) -> bool:
+        self._state_operation('set_coherent_ram', enabled)
+        return True
+
+    def notify_ram_write(self, addr: int, size: int) -> bool:
+        self._state_operation('notify_ram_write', addr, size)
+        return True
+
+    def memory_topology(self) -> bytes:
+        result = (ctypes.c_uint8 * 32)()
+        self._state_operation('memory_topology', result)
+        return bytes(result)
+
+    def set_ram_access_observer(self, observer: Callable) -> bool:
+        def bridge(_opaque: int, event) -> None:
+            try:
+                value = event.contents
+                observer({key: int(getattr(value, key)) for key, _ in value._fields_})
+            except BaseException as error:
+                errors = (self._group_owner or self)._memory_observer_errors
+                if len(errors) < 4096:
+                    errors.append(error)
+        callback = _RAM_ACCESS_BRIDGE(bridge)
+        self._state_operation('set_ram_access_observer',
+                              ctypes.cast(callback, ctypes.c_void_p), None)
+        (self._group_owner or self)._memory_bridges.append(callback)
+        return True
+
     def map_ram(self, name: str, addr: int, size: int) -> bool:
         self._ensure_open()
         return bool(
@@ -1324,8 +1589,6 @@ class NativeBackend:
         write_fn: MMIOWriteCallback,
     ) -> bool:
         self._ensure_open()
-        if self._group_owner is not None:
-            return self._group_owner.map_mmio(name, addr, size, read_fn, write_fn)
 
         def read_bridge(_opaque: int, io_addr: int, io_size: int) -> int:
             return int(read_fn(int(io_addr), int(io_size))) & 0xFFFFFFFFFFFFFFFF
@@ -1338,11 +1601,32 @@ class NativeBackend:
         ) -> None:
             write_fn(int(io_addr), int(io_value), int(io_size))
 
-        read_cb = _MMIO_READ_BRIDGE(read_bridge)
-        write_cb = _MMIO_WRITE_BRIDGE(write_bridge)
+        function = getattr(self._lib, 'hedgehog_backend_map_mmio_checked', None)
+        if function is not None:
+            def checked_read(opaque, address, width, value) -> bool:
+                try:
+                    value[0] = read_bridge(opaque, address, width)
+                    return True
+                except BaseException as error:
+                    self._memory_callback_failed(error)
+                    return False
+
+            def checked_write(opaque, address, value, width) -> bool:
+                try:
+                    write_bridge(opaque, address, value, width)
+                    return True
+                except BaseException as error:
+                    self._memory_callback_failed(error)
+                    return False
+            read_cb = _CHECKED_MMIO_READ_BRIDGE(checked_read)
+            write_cb = _CHECKED_MMIO_WRITE_BRIDGE(checked_write)
+        else:
+            function = self._lib.hedgehog_backend_map_mmio
+            read_cb = _MMIO_READ_BRIDGE(read_bridge)
+            write_cb = _MMIO_WRITE_BRIDGE(write_bridge)
 
         ok = bool(
-            self._lib.hedgehog_backend_map_mmio(
+            function(
                 self._handle,
                 name.encode('ascii', 'replace'),
                 ctypes.c_uint64(addr),
@@ -1355,7 +1639,7 @@ class NativeBackend:
         )
 
         if ok:
-            self._mmio_bridges.append((read_cb, write_cb))
+            (self._group_owner or self)._mmio_bridges.append((read_cb, write_cb))
         return ok
 
     def mem_read(self, addr: int, size: int) -> Tuple[int, bytes]:
@@ -1369,12 +1653,13 @@ class NativeBackend:
                 ctypes.c_uint64(size),
             )
         )
+        self._raise_memory_callback_error()
         return result, bytes(buf.raw)
 
     def mem_write(self, addr: int, data: bytes) -> int:
         self._ensure_open()
         buf = ctypes.create_string_buffer(data, len(data))
-        return int(
+        result = int(
             self._lib.hedgehog_backend_mem_write(
                 self._handle,
                 ctypes.c_uint64(addr),
@@ -1382,6 +1667,8 @@ class NativeBackend:
                 ctypes.c_uint64(len(data)),
             )
         )
+        self._raise_memory_callback_error()
+        return result
 
     def unmap(self, addr: int, size: int) -> bool:
         self._ensure_open()
@@ -1434,22 +1721,51 @@ class NativeBackend:
         return nwritten >= 0
 
     def set_tb_hook(self, callback: Optional[ExecHookCallback]) -> None:
-        self._ensure_open()
-        self._tb_hook_bridge = _maybe_wrap_exec_hook(callback)
-        self._lib.hedgehog_backend_set_tb_hook(
-            self._handle,
-            _callback_pointer(self._tb_hook_bridge),
-            None,
-        )
+        self._set_exec_hook('tb', callback)
 
     def set_insn_hook(self, callback: Optional[ExecHookCallback]) -> None:
+        self._set_exec_hook('insn', callback)
+
+    def _set_exec_hook(self, family: str, callback: Optional[ExecHookCallback]) -> None:
         self._ensure_open()
-        self._insn_hook_bridge = _maybe_wrap_exec_hook(callback)
-        self._lib.hedgehog_backend_set_insn_hook(
-            self._handle,
-            _callback_pointer(self._insn_hook_bridge),
-            None,
-        )
+        slot = self._exec_hook_slots.get(family)
+        if slot is None:
+            slot = [None]
+            self._exec_hook_slots[family] = slot
+        elif (slot[0] is None) == (callback is None):
+            slot[0] = callback
+            return
+        slot[0] = callback
+        attribute = '_' + family + '_hook_bridge'
+        bridge = getattr(self, attribute)
+        if bridge is None and callback is not None:
+            bridge = _wrap_exec_hook_slot(slot)
+            setattr(self, attribute, bridge)
+        # Retain this trampoline until close: an owner callback may change
+        # or remove its own hook while C is still executing that trampoline.
+        getattr(self._lib, 'hedgehog_backend_set_' + family + '_hook')(
+            self._handle, _callback_pointer(bridge) if callback is not None else None, None)
+
+    def set_exec_hook_ranges(self, instruction: bool,
+                             ranges: Tuple[Tuple[int, int], ...]) -> bool:
+        self._ensure_open()
+        function = getattr(self._lib, 'hedgehog_backend_set_exec_hook_ranges', None)
+        if function is None:
+            return False
+        if any(len(pair) != 2 or any(isinstance(v, bool) or not isinstance(v, int)
+                                    or not 0 <= v < 1 << 64 for v in pair)
+               for pair in ranges):
+            raise HedgehogError(HEDGEHOG_ERR_ARG, 'execution-hook bounds must be uint64 pairs')
+        if ranges == ((0, (1 << 64) - 1),):
+            ranges = ()
+        values = (_ExecHookRange * len(ranges))(*(_ExecHookRange(*r) for r in ranges))
+        ok, detail = _call_bool_with_error(
+            self._lib, function, self._handle, ctypes.c_bool(instruction),
+            values if ranges else None, ctypes.c_size_t(len(ranges)))
+        if not ok:
+            raise HedgehogError(HEDGEHOG_ERR_RESOURCE,
+                                detail or 'native execution-hook filter setup failed')
+        return True
 
     def set_instruction_markers(
         self,
@@ -1645,7 +1961,20 @@ class NativeBackend:
                 ctypes.byref(cpu_exit),
             )
         )
+        self._raise_memory_callback_error()
         return run_result, int(cpu_exit.value)
+
+    def run_interruptible(self, max_instructions: int) -> Tuple[int, int]:
+        self._ensure_open()
+        function = getattr(self._lib, 'hedgehog_backend_run_interruptible', None)
+        if function is None:
+            raise HedgehogError(HEDGEHOG_ERR_RESOURCE,
+                                'native backend lacks interruptible finite execution')
+        cpu_exit = ctypes.c_int(0)
+        result = function(self._handle, ctypes.c_uint64(max_instructions),
+                          ctypes.byref(cpu_exit))
+        self._raise_memory_callback_error()
+        return int(result), int(cpu_exit.value)
 
     def stop(self) -> None:
         self._ensure_open()
@@ -1660,6 +1989,75 @@ class NativeBackend:
             self._handle,
             ctypes.c_bool(asserted),
         )
+        return ok
+
+    def set_cpu_gpio(self, index: int, asserted: bool) -> bool:
+        self._ensure_open()
+        function = getattr(self._lib, 'hedgehog_backend_set_cpu_gpio', None)
+        if function is None:
+            return False
+        ok, _detail = _call_bool_with_error(
+            self._lib, function, self._handle, ctypes.c_uint(index), ctypes.c_bool(asserted))
+        return ok
+
+    def write_gicv3_mmio(self, region: int, offset: int, value: int, size: int) -> bool:
+        self._ensure_open()
+        function = getattr(self._lib, 'hedgehog_backend_write_gicv3_mmio', None)
+        if function is None:
+            return False
+        ok, _detail = _call_bool_with_error(
+            self._lib, function, self._handle, ctypes.c_uint(region),
+            ctypes.c_uint64(offset), ctypes.c_uint64(value), ctypes.c_uint(size))
+        return ok
+
+    def set_gicv3_irq(self, intid: int, asserted: bool) -> bool:
+        self._ensure_open()
+        function = getattr(self._lib, 'hedgehog_backend_set_gicv3_irq', None)
+        if function is None:
+            return False
+        ok, _detail = _call_bool_with_error(
+            self._lib, function, self._handle, ctypes.c_uint(intid), ctypes.c_bool(asserted))
+        return ok
+
+    def set_aarch32_nsacr(self, value: int) -> None:
+        self._ensure_open()
+        function = getattr(self._lib, 'hedgehog_backend_set_aarch32_nsacr', None)
+        if function is None:
+            raise HedgehogError(HEDGEHOG_ERR_RESOURCE, 'native backend lacks AArch32 NSACR setup')
+        ok, detail = _call_bool_with_error(
+            self._lib, function, self._handle, ctypes.c_uint32(value))
+        if not ok:
+            raise HedgehogError(HEDGEHOG_ERR_RESOURCE, detail or 'native NSACR setup failed')
+
+    def aarch32_fp_access_state(self) -> Dict[str, int]:
+        self._ensure_open()
+        function = getattr(self._lib, 'hedgehog_backend_aarch32_fp_access_state', None)
+        if function is None:
+            raise HedgehogError(HEDGEHOG_ERR_RESOURCE, 'native backend lacks AArch32 FP access state')
+        values = (ctypes.c_uint32 * 3)()
+        ok, detail = _call_bool_with_error(self._lib, function, self._handle, values)
+        if not ok:
+            raise HedgehogError(HEDGEHOG_ERR_RESOURCE, detail or 'native FP access state read failed')
+        return dict(zip(('nsacr', 'cpacr', 'fpexc'), values))
+
+    def set_arm_security(self, secure: bool) -> bool:
+        self._ensure_open()
+        function = getattr(self._lib, 'hedgehog_backend_set_arm_security', None)
+        if function is None:
+            return False
+        ok, _detail = _call_bool_with_error(
+            self._lib, function, self._handle, ctypes.c_bool(secure))
+        return ok
+
+    def set_arm_vector(self, monitor: bool, address: int) -> bool:
+        """Configure a reset-time AArch32 VBAR or MVBAR register."""
+        self._ensure_open()
+        function = getattr(self._lib, 'hedgehog_backend_set_arm_vector', None)
+        if function is None:
+            return False
+        ok, _detail = _call_bool_with_error(
+            self._lib, function, self._handle, ctypes.c_bool(monitor),
+            ctypes.c_uint32(address))
         return ok
 
     def set_aarch64_reset_state(self, current_el: int, secure: bool) -> bool:
@@ -2242,6 +2640,114 @@ class NativeBackend:
         )
         return ok
 
+    def aarch32_instruction_view(self) -> Dict[str, object]:
+        view = _AArch32InstructionView()
+        self._state_operation('aarch32_instruction_view', ctypes.byref(view))
+        if (view.version != 1 or view.size != ctypes.sizeof(view) or
+                view.length not in (2, 4) or view.thumb > 1 or view.reserved):
+            raise HedgehogError(HEDGEHOG_ERR_RESOURCE,
+                                'invalid native current-instruction view')
+        return {'version': 1, 'pc': int(view.pc), 'thumb': bool(view.thumb),
+                'length': int(view.length), 'bytes': bytes(view.bytes[:view.length]),
+                'physical_addresses': [int(p) for p in
+                                       view.physical_address[:view.length]]}
+
+    def aarch32_ram_word_view(self, address: int) -> Dict[str, object]:
+        if type(address) is not int or not 0 <= address <= 0xfffffffc or address & 3:
+            raise HedgehogError(HEDGEHOG_ERR_ARG,
+                                'AArch32 word view requires aligned uint32 address')
+        view = _AArch32RAMWordView()
+        self._state_operation('aarch32_ram_word_view', address, ctypes.byref(view))
+        if (view.version != 1 or view.size != ctypes.sizeof(view) or
+                view.address != address or view.reserved):
+            raise HedgehogError(HEDGEHOG_ERR_RESOURCE,
+                                'invalid native RAM word view')
+        return {'version': 1, 'address': int(view.address),
+                'bytes': bytes(view.bytes),
+                'physical_addresses': [int(p) for p in view.physical_address]}
+
+    def aarch32_cpu_state(self) -> bytes:
+        self._ensure_open()
+        size = ctypes.c_size_t()
+        self._state_operation('aarch32_cpu_state', None, 0, ctypes.byref(size))
+        if not 0 < size.value <= 1024 * 1024 + 32:
+            raise HedgehogError(HEDGEHOG_ERR_RESOURCE,
+                                'invalid native AArch32 checkpoint size')
+        data = (ctypes.c_uint8 * size.value)()
+        capacity = size.value
+        self._state_operation('aarch32_cpu_state', data, capacity,
+                              ctypes.byref(size))
+        if size.value != capacity:
+            raise HedgehogError(HEDGEHOG_ERR_RESOURCE,
+                                'native AArch32 checkpoint shape changed')
+        return bytes(data)
+
+    def _aarch32_cpu_state_argument(self, state: bytes):
+        if type(state) is not bytes or not 0 < len(state) <= 1024 * 1024 + 32:
+            raise HedgehogError(HEDGEHOG_ERR_ARG,
+                                'AArch32 checkpoint requires bounded bytes')
+        return (ctypes.c_uint8 * len(state)).from_buffer_copy(state)
+
+    def validate_aarch32_cpu_state(self, state: bytes) -> bool:
+        data = self._aarch32_cpu_state_argument(state)
+        self._state_operation('validate_aarch32_cpu_state', data, len(state))
+        return True
+
+    def aarch32_cpu_state_view(self, state: bytes) -> Dict[str, object]:
+        """Decode envelope fields after complete native validation.
+
+        The schema belongs to this SDK/native cohort. Consumers keep the token
+        opaque and use this view to cross-check their lifecycle metadata.
+        """
+        self.validate_aarch32_cpu_state(state)
+        native = state[32:]  # The enclosing native memory-topology digest.
+        if (len(native) < 784 or native[:8] != b'HHA32CP\0' or
+                int.from_bytes(native[8:12], 'big') != 1 or
+                int.from_bytes(native[12:16], 'big') != len(native)):
+            raise HedgehogError(HEDGEHOG_ERR_RESOURCE,
+                                'unsupported AArch32 checkpoint view schema')
+        def word(offset: int, width: int = 4, *, signed: bool = False) -> int:
+            return int.from_bytes(native[offset:offset + width], 'big',
+                                  signed=signed)
+        registers = {f'r{index}': word(100 + index * 4) for index in range(13)}
+        registers.update(sp=word(152), lr=word(156), pc=word(160), cpsr=word(88))
+        irq_lines = word(752)
+        return {
+            'version': 1,
+            'virtual_clock_ns': word(80, 8),
+            'registers': registers,
+            'pc': registers['pc'],
+            'cpsr': registers['cpsr'],
+            'irq_line_state': irq_lines,
+            'irq_line': bool(irq_lines & 2),  # Native CPU_INTERRUPT_HARD.
+            'halt_reason': word(756),
+            'event_register': word(760),
+            'power_state': word(764),
+            'interrupt_request': word(768),
+            'halted': word(772),
+            'exception_index': word(776, signed=True),
+            'exit_request': word(780),
+        }
+
+    def aarch32_cpu_state_diagnostics(self, state: bytes) -> Dict[str, object]:
+        """Inspect an admitted native token without executing or restoring it."""
+        self.validate_aarch32_cpu_state(state)
+        from ._aarch32_state import _diagnostic_fields
+        try:
+            return _diagnostic_fields(state)
+        except ValueError as exc:
+            raise HedgehogError(HEDGEHOG_ERR_RESOURCE,
+                                'unsupported AArch32 diagnostic token schema') from exc
+
+    def restore_aarch32_cpu_state(self, state: bytes) -> bool:
+        data = self._aarch32_cpu_state_argument(state)
+        self._state_operation('restore_aarch32_cpu_state', data, len(state))
+        return True
+
+    def reset_cpu(self) -> bool:
+        self._state_operation('reset_cpu')
+        return True
+
     def set_dirty_ram_tracking(self, enabled: bool) -> bool:
         self._ensure_open()
         configure = getattr(self._lib, 'hedgehog_backend_set_dirty_ram_tracking', None)
@@ -2340,9 +2846,13 @@ def _callback_pointer(callback: Optional[Any]) -> Optional[ctypes.c_void_p]:
 def _maybe_wrap_exec_hook(callback: Optional[ExecHookCallback]) -> Optional[object]:
     if callback is None:
         return None
+    return _wrap_exec_hook_slot([callback])
 
+
+def _wrap_exec_hook_slot(slot):
     def hook_bridge(_uc_ptr: int, pc: int, _opaque: int) -> bool:
-        return bool(callback(int(pc)))
+        callback = slot[0]
+        return bool(callback(int(pc))) if callback is not None else False
 
     return _EXEC_HOOK_BRIDGE(hook_bridge)
 
@@ -2456,6 +2966,11 @@ def _native_identity_before_load(candidate: str):
     if not os.path.dirname(candidate):
         return None
     path = os.path.abspath(candidate)
+    identity, stamp = _capture_native_file_identity(path)
+    return identity, path, stamp
+
+
+def _capture_native_file_identity(path: str):
     with open(path, 'rb') as source:
         before = os.fstat(source.fileno())
         digest = hashlib.sha256()
@@ -2465,7 +2980,68 @@ def _native_identity_before_load(candidate: str):
             raise HedgehogError(HEDGEHOG_ERR_RESOURCE, 'native library changed while reading its identity')
     identity = {'name': os.path.basename(os.path.realpath(path)),
                 'size': before.st_size, 'sha256': digest.hexdigest()}
-    return identity, path, _native_file_stamp(before)
+    return identity, _native_file_stamp(before)
+
+
+def _check_native_library_identity(
+    lib: ctypes.CDLL, path: str, before: Tuple[int, int, int, int, int],
+    *, phase: str = 'while loading',
+) -> None:
+    try:
+        after = _native_file_stamp(os.stat(path))
+    except OSError as error:
+        raise HedgehogError(
+            HEDGEHOG_ERR_RESOURCE, f'native library identity disappeared {phase}',
+        ) from error
+    if after != before:
+        raise HedgehogError(HEDGEHOG_ERR_RESOURCE, f'native library changed {phase}')
+    mapped = _native_loaded_file_id(lib)
+    if mapped is None:
+        raise HedgehogError(
+            HEDGEHOG_ERR_RESOURCE,
+            'loaded native library mapping identity is unavailable; '
+            'requires Linux ELF loader and mapping metadata',
+        )
+    if mapped != before[:2]:
+        raise HedgehogError(
+            HEDGEHOG_ERR_RESOURCE,
+            'loaded native library mapping differs from the selected file; '
+            'restart the process after replacing a loaded library',
+        )
+
+
+class NativeLibrarySelection:
+    """Load one explicit library and bind its identity before engine creation."""
+
+    def __init__(self, library_path: str):
+        if not isinstance(library_path, str) or not library_path or '\0' in library_path:
+            raise HedgehogError(HEDGEHOG_ERR_ARG, 'an explicit native library path is required')
+        try:
+            # Preserve path components such as a symlink followed by '..'.
+            path = library_path
+            if not os.path.isabs(path):
+                path = os.path.join(os.getcwd(), path)
+            identity, stamp = _capture_native_file_identity(path)
+            lib = ctypes.CDLL(path)
+        except OSError as error:
+            raise HedgehogError(
+                HEDGEHOG_ERR_RESOURCE,
+                f'cannot load explicit native library {path!r}: {error}',
+            ) from error
+        _check_native_library_identity(lib, path, stamp)
+        self._lib = lib
+        self._path = path
+        self._stamp = stamp
+        self._identity = MappingProxyType(identity)
+
+    def identity(self) -> Dict[str, object]:
+        """Return a defensive receipt for the library mapped at selection time."""
+        return dict(self._identity)
+
+    def _validated_library(self) -> ctypes.CDLL:
+        _check_native_library_identity(self._lib, self._path, self._stamp, phase='before reuse')
+        self._lib._hedgehog_native_identity = self.identity()
+        return self._lib
 
 
 def _load_native_library(library_path: Optional[str]) -> ctypes.CDLL:
@@ -2492,25 +3068,7 @@ def _load_native_library(library_path: Optional[str]) -> ctypes.CDLL:
             continue
         if captured is not None:
             identity, path, before = captured
-            try:
-                after = _native_file_stamp(os.stat(path))
-            except OSError as error:
-                raise HedgehogError(HEDGEHOG_ERR_RESOURCE, 'native library identity disappeared while loading') from error
-            if after != before:
-                raise HedgehogError(HEDGEHOG_ERR_RESOURCE, 'native library changed while loading')
-            mapped = _native_loaded_file_id(lib)
-            if mapped is None:
-                raise HedgehogError(
-                    HEDGEHOG_ERR_RESOURCE,
-                    'loaded native library mapping identity is unavailable; '
-                    'requires Linux ELF loader and mapping metadata',
-                )
-            if mapped != before[:2]:
-                raise HedgehogError(
-                    HEDGEHOG_ERR_RESOURCE,
-                    'loaded native library mapping differs from the selected file; '
-                    'restart the process after replacing a loaded library',
-                )
+            _check_native_library_identity(lib, path, before)
             lib._hedgehog_native_identity = identity
         else:
             lib._hedgehog_native_identity = None
@@ -2539,18 +3097,94 @@ def _packaged_library_candidates() -> List[str]:
     return matches
 
 
+def _bind_optional_native(lib: ctypes.CDLL, name: str, argtypes, restype) -> None:
+    try:
+        function = getattr(lib, name)
+    except AttributeError:
+        return
+    function.argtypes = argtypes
+    function.restype = restype
+
+
 def _configure_library_api(lib: ctypes.CDLL) -> None:
     error_ptr_t = ctypes.POINTER(ctypes.c_void_p)
 
+    _bind_optional_native(
+        lib,
+        "hedgehog_backend_set_exec_hook_ranges",
+        [
+            ctypes.c_void_p,
+            ctypes.c_bool,
+            ctypes.POINTER(_ExecHookRange),
+            ctypes.c_size_t,
+            error_ptr_t,
+        ],
+        ctypes.c_bool,
+    )
+
     lib.hedgehog_backend_initialize.argtypes = [error_ptr_t]
+    _bind_optional_native(
+        lib,
+        "hedgehog_backend_set_cpu_gpio",
+        [ctypes.c_void_p, ctypes.c_uint, ctypes.c_bool, error_ptr_t],
+        ctypes.c_bool,
+    )
+
+    _bind_optional_native(
+        lib,
+        "hedgehog_backend_write_gicv3_mmio",
+        [
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.c_uint,
+            error_ptr_t,
+        ],
+        ctypes.c_bool,
+    )
+    _bind_optional_native(
+        lib,
+        "hedgehog_backend_set_gicv3_irq",
+        [ctypes.c_void_p, ctypes.c_uint, ctypes.c_bool, error_ptr_t],
+        ctypes.c_bool,
+    )
+
+    _bind_optional_native(
+        lib,
+        "hedgehog_backend_set_aarch32_nsacr",
+        [ctypes.c_void_p, ctypes.c_uint32, error_ptr_t],
+        ctypes.c_bool,
+    )
+    _bind_optional_native(
+        lib,
+        "hedgehog_backend_aarch32_fp_access_state",
+        [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32), error_ptr_t],
+        ctypes.c_bool,
+    )
+
+    _bind_optional_native(
+        lib,
+        "hedgehog_backend_set_arm_security",
+        [ctypes.c_void_p, ctypes.c_bool, error_ptr_t],
+        ctypes.c_bool,
+    )
+
+    _bind_optional_native(
+        lib,
+        "hedgehog_backend_set_arm_vector",
+        [ctypes.c_void_p, ctypes.c_bool, ctypes.c_uint32, error_ptr_t],
+        ctypes.c_bool,
+    )
+
     lib.hedgehog_backend_initialize.restype = ctypes.c_bool
 
-    if hasattr(lib, 'hedgehog_backend_initialize_for_machine'):
-        lib.hedgehog_backend_initialize_for_machine.argtypes = [
-            ctypes.c_char_p,
-            error_ptr_t,
-        ]
-        lib.hedgehog_backend_initialize_for_machine.restype = ctypes.c_bool
+    _bind_optional_native(
+        lib,
+        "hedgehog_backend_initialize_for_machine",
+        [ctypes.c_char_p, error_ptr_t],
+        ctypes.c_bool,
+    )
 
     lib.hedgehog_backend_new.argtypes = [ctypes.c_char_p, error_ptr_t]
     lib.hedgehog_backend_new.restype = ctypes.c_void_p
@@ -2591,83 +3225,117 @@ def _configure_library_api(lib: ctypes.CDLL) -> None:
     ]
     lib.hedgehog_backend_poll_events.restype = ctypes.c_int
 
-    if hasattr(lib, 'hedgehog_backend_connect_cpu_output'):
-        lib.hedgehog_backend_connect_cpu_output.argtypes = [
-            ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p,
-            ctypes.c_void_p, error_ptr_t,
-        ]
-        lib.hedgehog_backend_connect_cpu_output.restype = ctypes.c_bool
+    _bind_optional_native(
+        lib,
+        "hedgehog_backend_connect_cpu_output",
+        [ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p, error_ptr_t],
+        ctypes.c_bool,
+    )
 
-    if hasattr(lib, 'hedgehog_backend_connect_system_call_observer'):
-        lib.hedgehog_backend_connect_system_call_observer.argtypes = [
-            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, error_ptr_t,
-        ]
-        lib.hedgehog_backend_connect_system_call_observer.restype = ctypes.c_bool
+    _bind_optional_native(
+        lib,
+        "hedgehog_backend_connect_system_call_observer",
+        [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, error_ptr_t],
+        ctypes.c_bool,
+    )
 
-    if hasattr(lib, 'hedgehog_backend_connect_cpu_wait_observer'):
-        lib.hedgehog_backend_connect_cpu_wait_observer.argtypes = [
-            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, error_ptr_t,
-        ]
-        lib.hedgehog_backend_connect_cpu_wait_observer.restype = ctypes.c_bool
+    _bind_optional_native(
+        lib,
+        "hedgehog_backend_connect_cpu_wait_observer",
+        [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, error_ptr_t],
+        ctypes.c_bool,
+    )
 
-    if hasattr(lib, 'hedgehog_backend_connect_cpu_reset_observer'):
-        lib.hedgehog_backend_connect_cpu_reset_observer.argtypes = [
-            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, error_ptr_t,
-        ]
-        lib.hedgehog_backend_connect_cpu_reset_observer.restype = ctypes.c_bool
+    _bind_optional_native(
+        lib,
+        "hedgehog_backend_connect_cpu_reset_observer",
+        [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, error_ptr_t],
+        ctypes.c_bool,
+    )
 
-    if hasattr(lib, 'hedgehog_backend_request_cpu_reset'):
-        lib.hedgehog_backend_request_cpu_reset.argtypes = [ctypes.c_void_p, error_ptr_t]
-        lib.hedgehog_backend_request_cpu_reset.restype = ctypes.c_bool
+    _bind_optional_native(
+        lib,
+        "hedgehog_backend_request_cpu_reset",
+        [ctypes.c_void_p, error_ptr_t],
+        ctypes.c_bool,
+    )
 
-    if hasattr(lib, 'hedgehog_backend_connect_virtual_timer'):
+    if hasattr(lib, "hedgehog_backend_connect_virtual_timer"):
         lib.hedgehog_backend_connect_virtual_timer.argtypes = [
-            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, error_ptr_t,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            error_ptr_t,
         ]
         lib.hedgehog_backend_connect_virtual_timer.restype = ctypes.c_bool
-        lib.hedgehog_backend_arm_virtual_timer.argtypes = [ctypes.c_void_p, ctypes.c_int64]
+        lib.hedgehog_backend_arm_virtual_timer.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int64,
+        ]
         lib.hedgehog_backend_arm_virtual_timer.restype = ctypes.c_bool
 
-    if hasattr(lib, 'hedgehog_backend_virtual_clock_ns'):
-        lib.hedgehog_backend_virtual_clock_ns.argtypes = []
-        lib.hedgehog_backend_virtual_clock_ns.restype = ctypes.c_int64
+    _bind_optional_native(lib, "hedgehog_backend_virtual_clock_ns", [], ctypes.c_int64)
 
-    if hasattr(lib, 'hedgehog_backend_configure_deterministic_clock'):
+    if hasattr(lib, "hedgehog_backend_configure_deterministic_clock"):
         lib.hedgehog_backend_configure_deterministic_clock.argtypes = [
-            ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint, ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.c_uint,
+            ctypes.c_void_p,
         ]
         lib.hedgehog_backend_configure_deterministic_clock.restype = ctypes.c_bool
-        for suffix in ('deterministic_clock_state', 'validate_deterministic_clock',
-                       'restore_deterministic_clock'):
-            function = getattr(lib, 'hedgehog_backend_' + suffix)
-            function.argtypes = [ctypes.c_void_p, ctypes.POINTER(_DeterministicClockState),
-                                 ctypes.c_void_p]
+        for suffix in (
+            "deterministic_clock_state",
+            "validate_deterministic_clock",
+            "restore_deterministic_clock",
+        ):
+            function = getattr(lib, "hedgehog_backend_" + suffix)
+            function.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(_DeterministicClockState),
+                ctypes.c_void_p,
+            ]
             function.restype = ctypes.c_bool
         lib.hedgehog_backend_advance_external_clock.argtypes = [
-            ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_void_p,
         ]
         lib.hedgehog_backend_advance_external_clock.restype = ctypes.c_bool
         lib.hedgehog_backend_advance_idle_clock.argtypes = [
-            ctypes.c_void_p, ctypes.c_int64, ctypes.POINTER(ctypes.c_bool), ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_bool),
+            ctypes.c_void_p,
         ]
         lib.hedgehog_backend_advance_idle_clock.restype = ctypes.c_bool
 
-    for suffix in ('arm_wait_state', 'validate_arm_wait_state',
-                   'restore_arm_wait_configuration', 'restore_arm_wait_state'):
-        function = getattr(lib, 'hedgehog_backend_' + suffix, None)
+    for suffix in (
+        "arm_wait_state",
+        "validate_arm_wait_state",
+        "restore_arm_wait_configuration",
+        "restore_arm_wait_state",
+    ):
+        function = getattr(lib, "hedgehog_backend_" + suffix, None)
         if function is not None:
-            function.argtypes = [ctypes.c_void_p, ctypes.POINTER(_ArmWaitState),
-                                 ctypes.c_void_p]
+            function.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(_ArmWaitState),
+                ctypes.c_void_p,
+            ]
             function.restype = ctypes.c_bool
 
-    if hasattr(lib, 'hedgehog_backend_set_dirty_ram_tracking'):
-        lib.hedgehog_backend_set_dirty_ram_tracking.argtypes = [
-            ctypes.c_void_p, ctypes.c_bool, error_ptr_t,
-        ]
-        lib.hedgehog_backend_set_dirty_ram_tracking.restype = ctypes.c_bool
+    _bind_optional_native(
+        lib,
+        "hedgehog_backend_set_dirty_ram_tracking",
+        [ctypes.c_void_p, ctypes.c_bool, error_ptr_t],
+        ctypes.c_bool,
+    )
 
-    if hasattr(lib, 'hedgehog_backend_collect_dirty_ram_pages'):
-        lib.hedgehog_backend_collect_dirty_ram_pages.argtypes = [
+    _bind_optional_native(
+        lib,
+        "hedgehog_backend_collect_dirty_ram_pages",
+        [
             ctypes.c_void_p,
             ctypes.POINTER(ctypes.c_uint64),
             ctypes.c_size_t,
@@ -2675,18 +3343,18 @@ def _configure_library_api(lib: ctypes.CDLL) -> None:
             ctypes.c_bool,
             ctypes.c_bool,
             error_ptr_t,
-        ]
-        lib.hedgehog_backend_collect_dirty_ram_pages.restype = ctypes.c_bool
+        ],
+        ctypes.c_bool,
+    )
 
-    if hasattr(lib, 'hedgehog_backend_new_with_machine'):
-        lib.hedgehog_backend_new_with_machine.argtypes = [
-            ctypes.c_char_p,
-            ctypes.c_char_p,
-            error_ptr_t,
-        ]
-        lib.hedgehog_backend_new_with_machine.restype = ctypes.c_void_p
+    _bind_optional_native(
+        lib,
+        "hedgehog_backend_new_with_machine",
+        [ctypes.c_char_p, ctypes.c_char_p, error_ptr_t],
+        ctypes.c_void_p,
+    )
 
-    if hasattr(lib, 'hedgehog_backend_new_cpus'):
+    if hasattr(lib, "hedgehog_backend_new_cpus"):
         lib.hedgehog_backend_new_cpus.argtypes = [ctypes.c_char_p, error_ptr_t]
         lib.hedgehog_backend_new_cpus.restype = ctypes.c_void_p
         lib.hedgehog_backend_cpu_count.argtypes = [ctypes.c_void_p]
@@ -2696,19 +3364,28 @@ def _configure_library_api(lib: ctypes.CDLL) -> None:
         lib.hedgehog_backend_current_cpu_index.argtypes = [ctypes.c_void_p]
         lib.hedgehog_backend_current_cpu_index.restype = ctypes.c_int
         lib.hedgehog_backend_cpu_power_state.argtypes = [
-            ctypes.c_void_p, ctypes.POINTER(_CPUPowerState), error_ptr_t,
+            ctypes.c_void_p,
+            ctypes.POINTER(_CPUPowerState),
+            error_ptr_t,
         ]
         lib.hedgehog_backend_cpu_power_state.restype = ctypes.c_bool
         lib.hedgehog_backend_request_cpu_power.argtypes = [
-            ctypes.c_void_p, ctypes.c_bool, ctypes.c_bool, error_ptr_t,
+            ctypes.c_void_p,
+            ctypes.c_bool,
+            ctypes.c_bool,
+            error_ptr_t,
         ]
         lib.hedgehog_backend_request_cpu_power.restype = ctypes.c_bool
         lib.hedgehog_backend_restore_cpu_control_state.argtypes = [
-            ctypes.c_void_p, ctypes.POINTER(_CPUPowerState), error_ptr_t,
+            ctypes.c_void_p,
+            ctypes.POINTER(_CPUPowerState),
+            error_ptr_t,
         ]
         lib.hedgehog_backend_restore_cpu_control_state.restype = ctypes.c_bool
         lib.hedgehog_backend_validate_cpu_control_state.argtypes = [
-            ctypes.c_void_p, ctypes.POINTER(_CPUPowerState), error_ptr_t,
+            ctypes.c_void_p,
+            ctypes.POINTER(_CPUPowerState),
+            error_ptr_t,
         ]
         lib.hedgehog_backend_validate_cpu_control_state.restype = ctypes.c_bool
 
@@ -2724,6 +3401,25 @@ def _configure_library_api(lib: ctypes.CDLL) -> None:
 
     lib.hedgehog_backend_free.argtypes = [ctypes.c_void_p]
     lib.hedgehog_backend_free.restype = None
+
+    _bind_optional_native(lib, 'hedgehog_backend_private_address_space',
+                          [ctypes.c_void_p], ctypes.c_bool)
+    _bind_optional_native(lib, 'hedgehog_backend_map_ram_alias',
+        [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint64, ctypes.c_uint64,
+         ctypes.c_void_p, ctypes.c_uint64, error_ptr_t], ctypes.c_bool)
+    _bind_optional_native(lib, 'hedgehog_backend_map_iommu',
+        [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint64, ctypes.c_uint64,
+         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, error_ptr_t], ctypes.c_bool)
+    _bind_optional_native(lib, 'hedgehog_backend_memory_topology',
+        [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8), error_ptr_t], ctypes.c_bool)
+    _bind_optional_native(lib, 'hedgehog_backend_set_coherent_ram',
+        [ctypes.c_void_p, ctypes.c_bool, error_ptr_t], ctypes.c_bool)
+    _bind_optional_native(lib, 'hedgehog_backend_notify_ram_write',
+        [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64, error_ptr_t], ctypes.c_bool)
+    _bind_optional_native(lib, 'hedgehog_backend_invalidate_memory_view',
+        [ctypes.c_void_p, error_ptr_t], ctypes.c_bool)
+    _bind_optional_native(lib, 'hedgehog_backend_set_ram_access_observer',
+        [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, error_ptr_t], ctypes.c_bool)
 
     lib.hedgehog_backend_map_ram.argtypes = [
         ctypes.c_void_p,
@@ -2743,6 +3439,10 @@ def _configure_library_api(lib: ctypes.CDLL) -> None:
         error_ptr_t,
     ]
     lib.hedgehog_backend_map_ram_ptr.restype = ctypes.c_bool
+
+    _bind_optional_native(lib, 'hedgehog_backend_map_mmio_checked',
+        [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint64, ctypes.c_uint64,
+         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, error_ptr_t], ctypes.c_bool)
 
     lib.hedgehog_backend_map_mmio.argtypes = [
         ctypes.c_void_p,
@@ -2780,11 +3480,8 @@ def _configure_library_api(lib: ctypes.CDLL) -> None:
     ]
     lib.hedgehog_backend_mem_unmap.restype = ctypes.c_bool
 
-    if hasattr(lib, 'hedgehog_backend_reg_size'):
-        lib.hedgehog_backend_reg_size.argtypes = [
-            ctypes.c_void_p, ctypes.c_int, error_ptr_t,
-        ]
-        lib.hedgehog_backend_reg_size.restype = ctypes.c_int
+    _bind_optional_native(lib, 'hedgehog_backend_reg_size',
+                          [ctypes.c_void_p, ctypes.c_int, error_ptr_t], ctypes.c_int)
 
     lib.hedgehog_backend_reg_read.argtypes = [
         ctypes.c_void_p,
@@ -2818,45 +3515,17 @@ def _configure_library_api(lib: ctypes.CDLL) -> None:
     ]
     lib.hedgehog_backend_set_insn_hook.restype = None
 
-    if hasattr(lib, 'hedgehog_backend_set_instruction_markers'):
-        lib.hedgehog_backend_set_instruction_markers.argtypes = [
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_uint64),
-            ctypes.c_size_t,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            error_ptr_t,
-        ]
-        lib.hedgehog_backend_set_instruction_markers.restype = ctypes.c_bool
+    _bind_optional_native(lib, 'hedgehog_backend_set_instruction_markers',
+                          [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p, error_ptr_t], ctypes.c_bool)
 
-    if hasattr(lib, 'hedgehog_backend_set_instruction_marker_aarch64_gpr_filter'):
-        lib.hedgehog_backend_set_instruction_marker_aarch64_gpr_filter.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_uint64,
-            ctypes.c_uint,
-            ctypes.c_uint64,
-            ctypes.c_uint64,
-            error_ptr_t,
-        ]
-        lib.hedgehog_backend_set_instruction_marker_aarch64_gpr_filter.restype = ctypes.c_bool
+    _bind_optional_native(lib, 'hedgehog_backend_set_instruction_marker_aarch64_gpr_filter',
+                          [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint, ctypes.c_uint64, ctypes.c_uint64, error_ptr_t], ctypes.c_bool)
 
-    if hasattr(lib, 'hedgehog_backend_set_write_watchpoint'):
-        lib.hedgehog_backend_set_write_watchpoint.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_uint64,
-            ctypes.c_uint64,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            error_ptr_t,
-        ]
-        lib.hedgehog_backend_set_write_watchpoint.restype = ctypes.c_bool
+    _bind_optional_native(lib, 'hedgehog_backend_set_write_watchpoint',
+                          [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_void_p, error_ptr_t], ctypes.c_bool)
 
-    if hasattr(lib, 'hedgehog_backend_get_last_write_watchpoint_address'):
-        lib.hedgehog_backend_get_last_write_watchpoint_address.argtypes = [
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_uint64),
-        ]
-        lib.hedgehog_backend_get_last_write_watchpoint_address.restype = ctypes.c_bool
+    _bind_optional_native(lib, 'hedgehog_backend_get_last_write_watchpoint_address',
+                          [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64)], ctypes.c_bool)
 
     lib.hedgehog_backend_set_invalid_insn_hook.argtypes = [
         ctypes.c_void_p,
@@ -2872,20 +3541,11 @@ def _configure_library_api(lib: ctypes.CDLL) -> None:
     ]
     lib.hedgehog_backend_set_invalid_mem_hook.restype = None
 
-    if hasattr(lib, 'hedgehog_backend_set_invalid_mem_diagnostic_capture'):
-        lib.hedgehog_backend_set_invalid_mem_diagnostic_capture.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_bool,
-            error_ptr_t,
-        ]
-        lib.hedgehog_backend_set_invalid_mem_diagnostic_capture.restype = ctypes.c_bool
+    _bind_optional_native(lib, 'hedgehog_backend_set_invalid_mem_diagnostic_capture',
+                          [ctypes.c_void_p, ctypes.c_bool, error_ptr_t], ctypes.c_bool)
 
-    if hasattr(lib, 'hedgehog_backend_get_last_invalid_mem_diagnostic'):
-        lib.hedgehog_backend_get_last_invalid_mem_diagnostic.argtypes = [
-            ctypes.c_void_p,
-            ctypes.POINTER(_InvalidMemoryDiagnostic),
-        ]
-        lib.hedgehog_backend_get_last_invalid_mem_diagnostic.restype = ctypes.c_bool
+    _bind_optional_native(lib, 'hedgehog_backend_get_last_invalid_mem_diagnostic',
+                          [ctypes.c_void_p, ctypes.POINTER(_InvalidMemoryDiagnostic)], ctypes.c_bool)
 
     lib.hedgehog_backend_reset.argtypes = [ctypes.c_void_p]
     lib.hedgehog_backend_reset.restype = None
@@ -2904,6 +3564,9 @@ def _configure_library_api(lib: ctypes.CDLL) -> None:
         ctypes.c_uint64,
         ctypes.POINTER(ctypes.c_int),
     ]
+    _bind_optional_native(lib, 'hedgehog_backend_run_interruptible',
+                          [ctypes.c_void_p, ctypes.c_uint64, ctypes.POINTER(ctypes.c_int)], ctypes.c_int)
+
     lib.hedgehog_backend_run.restype = ctypes.c_int
 
     lib.hedgehog_backend_stop.argtypes = [ctypes.c_void_p]
@@ -2916,14 +3579,8 @@ def _configure_library_api(lib: ctypes.CDLL) -> None:
     ]
     lib.hedgehog_backend_set_hard_interrupt.restype = ctypes.c_bool
 
-    if hasattr(lib, 'hedgehog_backend_set_aarch64_reset_state'):
-        lib.hedgehog_backend_set_aarch64_reset_state.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_uint,
-            ctypes.c_bool,
-            error_ptr_t,
-        ]
-        lib.hedgehog_backend_set_aarch64_reset_state.restype = ctypes.c_bool
+    _bind_optional_native(lib, 'hedgehog_backend_set_aarch64_reset_state',
+                          [ctypes.c_void_p, ctypes.c_uint, ctypes.c_bool, error_ptr_t], ctypes.c_bool)
 
     observer_symbols = ('system_call_observer_state', 'validate_system_call_observer_state',
                         'restore_system_call_observer_state', 'system_call_request_status')
@@ -2956,83 +3613,50 @@ def _configure_library_api(lib: ctypes.CDLL) -> None:
                                 error_ptr_t]
             function.restype = ctypes.c_bool
 
-    if hasattr(lib, 'hedgehog_backend_add_aarch64_cp_reg'):
-        lib.hedgehog_backend_add_aarch64_cp_reg.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_uint,
-            ctypes.c_uint,
-            ctypes.c_uint,
-            ctypes.c_uint,
-            ctypes.c_uint,
-            ctypes.c_uint,
-            ctypes.c_bool,
-            ctypes.c_bool,
-            ctypes.c_uint64,
-            error_ptr_t,
-        ]
-        lib.hedgehog_backend_add_aarch64_cp_reg.restype = ctypes.c_bool
+    _bind_optional_native(lib, 'hedgehog_backend_add_aarch64_cp_reg',
+                          [ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_bool, ctypes.c_bool, ctypes.c_uint64, error_ptr_t], ctypes.c_bool)
 
-    if hasattr(lib, 'hedgehog_backend_set_aarch64_cp_reg_value'):
-        lib.hedgehog_backend_set_aarch64_cp_reg_value.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_uint,
-            ctypes.c_uint,
-            ctypes.c_uint,
-            ctypes.c_uint,
-            ctypes.c_uint,
-            ctypes.c_uint64,
-            ctypes.c_uint64,
-            error_ptr_t,
-        ]
-        lib.hedgehog_backend_set_aarch64_cp_reg_value.restype = ctypes.c_bool
+    _bind_optional_native(lib, 'hedgehog_backend_set_aarch64_cp_reg_value',
+                          [ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint64, ctypes.c_uint64, error_ptr_t], ctypes.c_bool)
 
-    if hasattr(lib, 'hedgehog_backend_arm_diagnostics'):
-        lib.hedgehog_backend_arm_diagnostics.argtypes = [
-            ctypes.c_void_p,
-            ctypes.POINTER(_ArmDiagnostics),
-            error_ptr_t,
-        ]
-        lib.hedgehog_backend_arm_diagnostics.restype = ctypes.c_bool
+    _bind_optional_native(lib, 'hedgehog_backend_arm_diagnostics',
+                          [ctypes.c_void_p, ctypes.POINTER(_ArmDiagnostics), error_ptr_t], ctypes.c_bool)
 
-    if hasattr(lib, 'hedgehog_backend_restore_arm_generic_timers'):
-        lib.hedgehog_backend_restore_arm_generic_timers.argtypes = [
-            ctypes.c_void_p,
-            ctypes.POINTER(_ArmGenericTimerState),
-            error_ptr_t,
-        ]
-        lib.hedgehog_backend_restore_arm_generic_timers.restype = ctypes.c_bool
+    _bind_optional_native(lib, 'hedgehog_backend_restore_arm_generic_timers',
+                          [ctypes.c_void_p, ctypes.POINTER(_ArmGenericTimerState), error_ptr_t], ctypes.c_bool)
 
-    if hasattr(lib, 'hedgehog_backend_arm_diagnostics_v2'):
-        lib.hedgehog_backend_arm_diagnostics_v2.argtypes = [
-            ctypes.c_void_p,
-            ctypes.POINTER(_ArmDiagnosticsV2),
-            ctypes.c_size_t,
-            error_ptr_t,
-        ]
-        lib.hedgehog_backend_arm_diagnostics_v2.restype = ctypes.c_bool
+    _bind_optional_native(lib, 'hedgehog_backend_arm_diagnostics_v2',
+                          [ctypes.c_void_p, ctypes.POINTER(_ArmDiagnosticsV2), ctypes.c_size_t, error_ptr_t], ctypes.c_bool)
 
-    if hasattr(lib, 'hedgehog_backend_restore_arm_execution_state'):
-        lib.hedgehog_backend_restore_arm_execution_state.argtypes = [
-            ctypes.c_void_p,
-            ctypes.POINTER(_ArmExecutionState),
-            error_ptr_t,
-        ]
-        lib.hedgehog_backend_restore_arm_execution_state.restype = ctypes.c_bool
+    _bind_optional_native(lib, 'hedgehog_backend_restore_arm_execution_state',
+                          [ctypes.c_void_p, ctypes.POINTER(_ArmExecutionState), error_ptr_t], ctypes.c_bool)
 
-    if hasattr(lib, 'hedgehog_backend_clear_exclusive_reservation'):
-        lib.hedgehog_backend_clear_exclusive_reservation.argtypes = [
-            ctypes.c_void_p,
-            error_ptr_t,
-        ]
-        lib.hedgehog_backend_clear_exclusive_reservation.restype = ctypes.c_bool
+    _bind_optional_native(lib, 'hedgehog_backend_aarch32_cpu_state',
+                          [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8),
+                           ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t),
+                           error_ptr_t], ctypes.c_bool)
+    for name in ('validate_aarch32_cpu_state', 'restore_aarch32_cpu_state'):
+        _bind_optional_native(lib, 'hedgehog_backend_' + name,
+                              [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8),
+                               ctypes.c_size_t, error_ptr_t], ctypes.c_bool)
+    _bind_optional_native(lib, 'hedgehog_backend_reset_cpu',
+                          [ctypes.c_void_p, error_ptr_t], ctypes.c_bool)
+    _bind_optional_native(lib, 'hedgehog_backend_aarch32_instruction_view',
+                          [ctypes.c_void_p, ctypes.POINTER(_AArch32InstructionView),
+                           error_ptr_t], ctypes.c_bool)
+    _bind_optional_native(lib, 'hedgehog_backend_aarch32_ram_word_view',
+                          [ctypes.c_void_p, ctypes.c_uint64,
+                           ctypes.POINTER(_AArch32RAMWordView), error_ptr_t],
+                          ctypes.c_bool)
 
-    if hasattr(lib, 'error_get_pretty'):
-        lib.error_get_pretty.argtypes = [ctypes.c_void_p]
-        lib.error_get_pretty.restype = ctypes.c_char_p
+    _bind_optional_native(lib, 'hedgehog_backend_clear_exclusive_reservation',
+                          [ctypes.c_void_p, error_ptr_t], ctypes.c_bool)
 
-    if hasattr(lib, 'error_free'):
-        lib.error_free.argtypes = [ctypes.c_void_p]
-        lib.error_free.restype = None
+    _bind_optional_native(lib, 'error_get_pretty',
+                          [ctypes.c_void_p], ctypes.c_char_p)
+
+    _bind_optional_native(lib, 'error_free',
+                          [ctypes.c_void_p], None)
 
 
 def _call_bool_with_error(

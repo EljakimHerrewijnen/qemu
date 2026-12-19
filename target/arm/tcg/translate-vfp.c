@@ -872,6 +872,11 @@ static bool trans_VMSR_VMRS(DisasContext *s, arg_VMSR_VMRS *a)
         case ARM_VFP_FPINST:
         case ARM_VFP_FPINST2:
             tmp = load_cpu_field(vfp.xregs[a->reg]);
+            if (a->reg == ARM_VFP_FPEXC &&
+                arm_dc_feature(s, ARM_FEATURE_V8) &&
+                !arm_dc_feature(s, ARM_FEATURE_M)) {
+                tcg_gen_ori_i32(tmp, tmp, FPEXC_V8_RES1);
+            }
             break;
         case ARM_VFP_FPSCR:
             if (a->rt == 15) {

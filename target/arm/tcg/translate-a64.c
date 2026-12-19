@@ -3433,6 +3433,11 @@ static void gen_load_exclusive(DisasContext *s, int rt, int rt2, int rn,
         tcg_gen_mov_i64(cpu_reg(s, rt), cpu_exclusive_val);
     }
     tcg_gen_mov_i64(cpu_exclusive_addr, clean_addr);
+#ifndef CONFIG_USER_ONLY
+    gen_helper_hedgehog_exclusive_ram(tcg_env, cpu_exclusive_addr,
+        tcg_constant_i32((1 << size) * (is_pair ? 2 : 1)),
+        tcg_constant_i32(get_mem_index(s)));
+#endif
 }
 
 static void gen_store_exclusive(DisasContext *s, int rd, int rt, int rt2,

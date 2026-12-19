@@ -88,7 +88,9 @@ Provide guidance for thorough exploration and analysis of the hedgehog module's 
 - `cpu-exec.c`: Modified to call TB hooks before/after block execution
 - `cputlb.c`: Modified to call invalid-memory hooks for unmapped/protected accesses
 
-**Pattern:** Each hook is conditionally compiled (`#ifdef CONFIG_HEDGEHOG`) and only fires if a hook is registered in the backend.
+**Pattern:** Hook dispatch checks the native backend's registered capabilities.
+Inspect the current Meson configuration before assuming a compile-time macro;
+an undocumented `CONFIG_HEDGEHOG` guard would silently disable these paths.
 
 ## Common Research Workflows
 
@@ -199,6 +201,33 @@ bytes returned to user
 ```
 
 ## Code Reading Recommendations
+
+### AArch32 access-state setup and observation
+
+```mermaid
+%%{init: {"theme": "base", "themeVariables": {"background": "#ffffff", "primaryTextColor": "#17202a", "lineColor": "#566573"}}}%%
+flowchart LR
+    A[Application state] --> B[Python setup API]
+    B --> C[ctypes and C ABI]
+    C --> D[Native NSACR]
+    D --> E[Guest CPACR / FPEXC]
+    E --> F{CPU access check}
+    F -->|Allowed| G[Execute FP]
+    F -->|Denied| H[Architectural exception]
+    classDef control fill:#e8f0fe,stroke:#4285f4,color:#17202a
+    classDef guest fill:#e6f4ea,stroke:#34a853,color:#17202a
+    classDef exception fill:#fce8e6,stroke:#ea4335,color:#17202a
+    class D control
+    class E,G guest
+    class H exception
+```
+
+Blue denotes secure access control, green denotes guest execution, and red
+denotes an exception. Setup is accepted only before execution; observation
+returns native NSACR/CPACR/FPEXC without changing those registers. API and
+ctypes details live in `python/qemu/hedgehog/docs.md`. Architectural permission
+checks stay in QEMU's ARM CPU implementation; application startup policy stays
+outside the CPU emulator.
 
 ### For Quick Understanding (30 min)
 1. Read `Python API Docs`: `python/qemu/hedgehog/docs.md` (API overview)

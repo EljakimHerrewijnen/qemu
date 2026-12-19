@@ -58,26 +58,22 @@ int aarch64_cpu_gdb_write_register(CPUState *cs, uint8_t *mem_buf, int n)
 {
     ARMCPU *cpu = ARM_CPU(cs);
     CPUARMState *env = &cpu->env;
-    uint64_t tmp;
-
-    tmp = ldq_p(mem_buf);
-
     if (n < 31) {
         /* Core integer register.  */
-        env->xregs[n] = tmp;
+        env->xregs[n] = ldq_p(mem_buf);
         return 8;
     }
     switch (n) {
     case 31:
-        env->xregs[31] = tmp;
+        env->xregs[31] = ldq_p(mem_buf);
         return 8;
     case 32:
-        env->pc = tmp;
+        env->pc = ldq_p(mem_buf);
         return 8;
     case 33:
         /* CPSR */
         /* pstate is now a 64-bit value; can we simply adjust the xml? */
-        pstate_write(env, tmp);
+        pstate_write(env, ldl_p(mem_buf));
         return 4;
     }
     /* Unknown register.  */

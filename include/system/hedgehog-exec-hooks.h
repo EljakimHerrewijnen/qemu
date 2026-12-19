@@ -65,6 +65,9 @@ void hedgehog_exec_hook_set_tb(HedgehogBackend *uc,
 void hedgehog_exec_hook_set_insn(HedgehogBackend *uc,
                                 HedgehogExecHookFunc hook_fn,
                                 void *opaque);
+bool hedgehog_exec_hook_set_ranges(HedgehogBackend *uc, bool instruction,
+                                    const HedgehogExecHookRange *ranges,
+                                    size_t count, Error **errp);
 void hedgehog_exec_hook_set_invalid_insn(
     HedgehogBackend *uc,
     HedgehogInvalidInsnHookFunc hook_fn,
@@ -94,6 +97,19 @@ void hedgehog_exec_hook_cpu_wait(
     CPUState *cpu, HedgehogCPUWaitKind kind, vaddr pc,
     unsigned current_el);
 
+void hedgehog_exec_hook_set_coherent_ram(CPUState *cpu, bool enabled);
+bool hedgehog_exec_hook_ram_access_enabled(CPUState *cpu, bool write);
+void hedgehog_exec_hook_set_ram_access_observer(CPUState *cpu,
+    HedgehogRAMAccessFunc observer, void *opaque);
+void hedgehog_exec_hook_ram_access(CPUState *cpu, uint64_t physical_address,
+    void *host, uint64_t size, bool write);
+void *hedgehog_exec_hook_ram_pointer(CPUState *cpu, uint64_t address,
+    uint64_t size, bool write);
+void hedgehog_exec_hook_record_exclusive_ram(CPUState *cpu, void *host,
+    uint32_t size);
+
+/* Registered block observers require nonchaining TB dispatch on this CPU. */
+bool hedgehog_exec_hook_block_observation_active(CPUState *cpu);
 bool hedgehog_exec_hook_tb_enter(CPUState *cpu, vaddr pc);
 bool hedgehog_exec_hook_insn(CPUState *cpu, vaddr pc);
 HedgehogInvalidInsnDisposition hedgehog_exec_hook_invalid_insn(

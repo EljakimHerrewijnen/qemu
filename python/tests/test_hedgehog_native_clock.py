@@ -87,6 +87,29 @@ emu.close()
 ''')
 
 
+def test_interrupt_entry_does_not_spend_counted_instruction_budget() -> None:
+    _run(SETUP + r'''
+emu.mem_write(0, bytes.fromhex(
+    '01113ed5'  # MRS X1,SCR_EL3
+    '21007fb2'  # ORR X1,X1,#2: route IRQ to EL3
+    '01111ed5'  # MSR SCR_EL3,X1
+    'df3f03d5'  # ISB
+    'ff4203d5'  # MSR DAIFClr,#2
+))
+emu.mem_write(0x280, bytes.fromhex('400580d200000014'))  # MOV X0,#42; B .
+assert emu.qemu_run_interruptible(5)[0] == c.QEMU_HEDGEHOG_RUN_BUDGET_EXHAUSTED
+before = emu.qemu_deterministic_clock_state()
+emu.qemu_set_hard_interrupt(True)
+assert emu.qemu_run_interruptible(1)[0] == c.QEMU_HEDGEHOG_RUN_BUDGET_EXHAUSTED
+after = emu.qemu_deterministic_clock_state()
+assert after['instruction_count'] == before['instruction_count'] + 1
+assert after['clock_ns'] == before['clock_ns'] + 4
+assert emu.reg_read(0, size=8) == 42
+assert emu.qemu_get_pc() == 0x284
+emu.close()
+''')
+
+
 def test_mmio_reads_are_observational_and_external_domain_cannot_run_concurrently() -> None:
     _run(SETUP + r'''
 samples = []

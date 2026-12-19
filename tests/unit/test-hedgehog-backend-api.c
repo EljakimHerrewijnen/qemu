@@ -2,6 +2,87 @@
 #include "system/hedgehog-backend.h"
 #include "system/hedgehog-exec-hooks.h"
 
+typedef bool hedgehog_aarch32_cpu_state_sig(
+    HedgehogBackend *, uint8_t *, size_t, size_t *, Error **);
+typedef bool hedgehog_aarch32_cpu_restore_sig(
+    HedgehogBackend *, const uint8_t *, size_t, Error **);
+typedef bool hedgehog_reset_cpu_sig(HedgehogBackend *, Error **);
+typedef bool hedgehog_aarch32_instruction_view_sig(
+    HedgehogBackend *, HedgehogAArch32InstructionView *, Error **);
+typedef bool hedgehog_aarch32_ram_word_view_sig(
+    HedgehogBackend *, uint64_t, HedgehogAArch32RAMWordView *, Error **);
+_Static_assert(sizeof(HedgehogAArch32RAMWordView) == 56,
+               "bounded RAM word view ABI size");
+_Static_assert(__builtin_types_compatible_p(
+    __typeof__(hedgehog_backend_aarch32_ram_word_view),
+    hedgehog_aarch32_ram_word_view_sig), "bounded RAM word view ABI");
+_Static_assert(sizeof(HedgehogAArch32InstructionView) == 64,
+               "bounded instruction view ABI size");
+_Static_assert(__builtin_types_compatible_p(
+    __typeof__(hedgehog_backend_aarch32_instruction_view),
+    hedgehog_aarch32_instruction_view_sig), "bounded instruction view ABI");
+_Static_assert(__builtin_types_compatible_p(
+    __typeof__(hedgehog_backend_aarch32_cpu_state),
+    hedgehog_aarch32_cpu_state_sig), "AArch32 capture ABI");
+_Static_assert(__builtin_types_compatible_p(
+    __typeof__(hedgehog_backend_validate_aarch32_cpu_state),
+    hedgehog_aarch32_cpu_restore_sig), "AArch32 validate ABI");
+_Static_assert(__builtin_types_compatible_p(
+    __typeof__(hedgehog_backend_restore_aarch32_cpu_state),
+    hedgehog_aarch32_cpu_restore_sig), "AArch32 restore ABI");
+_Static_assert(__builtin_types_compatible_p(
+    __typeof__(hedgehog_backend_reset_cpu),
+    hedgehog_reset_cpu_sig), "stopped CPU reset ABI");
+
+typedef bool hedgehog_ram_alias_sig(HedgehogBackend *, const char *,
+    hwaddr, uint64_t, HedgehogBackend *, hwaddr, Error **);
+typedef bool hedgehog_iommu_map_sig(HedgehogBackend *, const char *,
+    hwaddr, uint64_t, HedgehogBackend *, HedgehogIOMMUTranslateFunc, void *,
+    Error **);
+typedef bool hedgehog_memory_topology_sig(HedgehogBackend *, uint8_t *, Error **);
+typedef bool hedgehog_notify_ram_write_sig(HedgehogBackend *, hwaddr,
+    uint64_t, Error **);
+_Static_assert(sizeof(HedgehogIOMMUTranslation) == 24, "IOMMU translation ABI");
+_Static_assert(sizeof(HedgehogRAMAccessEvent) == 40, "RAM access ABI");
+_Static_assert(__builtin_types_compatible_p(
+    __typeof__(hedgehog_backend_map_ram_alias), hedgehog_ram_alias_sig),
+    "native RAM alias ABI");
+_Static_assert(__builtin_types_compatible_p(
+    __typeof__(hedgehog_backend_map_iommu), hedgehog_iommu_map_sig),
+    "native IOMMU aperture ABI");
+_Static_assert(__builtin_types_compatible_p(
+    __typeof__(hedgehog_backend_memory_topology), hedgehog_memory_topology_sig),
+    "physical topology ABI");
+_Static_assert(__builtin_types_compatible_p(
+    __typeof__(hedgehog_backend_notify_ram_write), hedgehog_notify_ram_write_sig),
+    "completed host RAM write ABI");
+
+typedef bool hedgehog_exec_ranges_sig(HedgehogBackend *, bool,
+                                      const HedgehogExecHookRange *, size_t,
+                                      Error **);
+_Static_assert(sizeof(HedgehogExecHookRange) == 16, "execution-hook range ABI");
+_Static_assert(offsetof(HedgehogExecHookRange, end) == 8,
+               "execution-hook upper-bound ABI");
+_Static_assert(__builtin_types_compatible_p(
+    __typeof__(hedgehog_backend_set_exec_hook_ranges),
+    hedgehog_exec_ranges_sig), "execution-hook filter signature");
+
+typedef bool hedgehog_set_aarch32_nsacr_sig(HedgehogBackend *, uint32_t,
+                                          Error **);
+typedef bool hedgehog_aarch32_fp_access_state_sig(HedgehogBackend *, uint32_t *,
+                                                Error **);
+typedef HedgehogRunResult hedgehog_run_interruptible_sig(HedgehogBackend *,
+                                                        uint64_t, int *);
+_Static_assert(__builtin_types_compatible_p(
+    __typeof__(hedgehog_backend_set_aarch32_nsacr),
+    hedgehog_set_aarch32_nsacr_sig), "AArch32 NSACR setup ABI");
+_Static_assert(__builtin_types_compatible_p(
+    __typeof__(hedgehog_backend_aarch32_fp_access_state),
+    hedgehog_aarch32_fp_access_state_sig), "AArch32 FP access observation ABI");
+_Static_assert(__builtin_types_compatible_p(
+    __typeof__(hedgehog_backend_run_interruptible),
+    hedgehog_run_interruptible_sig), "interruptible finite run ABI");
+
 typedef int hedgehog_reg_read_sig(HedgehogBackend *uc, int regno,
                                  uint8_t *buf, size_t buf_size,
                                  Error **errp);

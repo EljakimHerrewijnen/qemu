@@ -1031,6 +1031,16 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
                 cpu->cflags_next_tb = -1;
             }
 
+            /*
+             * The embedding block callback runs at this outer dispatch.
+             * Both direct and lookup-pointer chaining would bypass it. Keep
+             * a distinct nonchaining TB variant for each observed CPU, even
+             * when an exact next-TB count was supplied by icount.
+             */
+            if (hedgehog_exec_hook_block_observation_active(cpu)) {
+                s.cflags |= CF_NO_GOTO_TB | CF_NO_GOTO_PTR;
+            }
+
             if (check_for_breakpoints(cpu, s.pc, &s.cflags)) {
                 break;
             }

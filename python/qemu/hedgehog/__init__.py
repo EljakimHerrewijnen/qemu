@@ -12,7 +12,10 @@ in-tree QEMU Hedgehog backend implementation.
 
 from . import constants
 from .api import Hedgehog, InvalidInstruction
-from .backend import CPUWaitEvent, BackendProtocol, InvalidMemoryDiagnostic, NativeBackend
+from .backend import (
+    CPUWaitEvent, BackendProtocol, InvalidMemoryDiagnostic, NativeBackend,
+    NativeLibrarySelection,
+)
 from .errors import HedgehogError, hedgehog_strerror
 
 
@@ -29,4 +32,5 @@ __all__ = (
     'hedgehog_strerror',
     'BackendProtocol',
     'NativeBackend',
+    'NativeLibrarySelection',
 ) + constants.__all__

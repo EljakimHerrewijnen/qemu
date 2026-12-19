@@ -766,7 +766,7 @@ static uint64_t cpacr_read(CPUARMState *env, const ARMCPRegInfo *ri)
     if (arm_feature(env, ARM_FEATURE_EL3) && !arm_el_is_aa64(env, 3) &&
         !arm_is_secure(env)) {
         if (!FIELD_EX32(env->cp15.nsacr, NSACR, CP10)) {
-            value = ~(R_CPACR_CP11_MASK | R_CPACR_CP10_MASK);
+            value &= ~(R_CPACR_CP11_MASK | R_CPACR_CP10_MASK);
         }
         if (FIELD_EX32(env->cp15.nsacr, NSACR, NSASEDIS)) {
             value |= R_CPACR_ASEDIS_MASK;

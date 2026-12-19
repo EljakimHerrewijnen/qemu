@@ -103,12 +103,90 @@ Arguments:
 - `library_path`: optional explicit shared library path. If omitted, the
   library is discovered via `$QEMU_HEDGEHOG_BACKEND_LIBRARY`, the bundled
   `_native/` directory, or the system linker.
+- `native_selection`: optional validated library selection for strict loading.
+  Pass it without `library_path` or `backend`.
 - `coverage`: enable coverage tracking. Accepts `False` (default, disabled),
   `True` (block-level), a mode string such as `"block"`, or an iterable of
   mode strings. See [Coverage tracking](#coverage-tracking) for details.
 
 The `backend` parameter is reserved for unit-test injection of a custom
 `BackendProtocol` implementation and is not intended for production use.
+
+### Strict native library selection
+
+Use `NativeLibrarySelection` to load one explicit filesystem path and obtain
+the loaded identity before constructing an engine. Relative paths are resolved
+against the current working directory at selection time. Selection requires
+Linux ELF loader and mapping metadata. It raises `HedgehogError` on open, load,
+or identity failure without trying environment, bundled, or linker candidates.
+
+```python
+from qemu.hedgehog import (
+    HEDGEHOG_ARCH_ARM64, HEDGEHOG_MODE_ARM, Hedgehog, NativeLibrarySelection,
+)
+
+selection = NativeLibrarySelection("build/libqemu-hedgehog-backend.so")
+receipt = selection.identity()
+emu = Hedgehog(HEDGEHOG_ARCH_ARM64, HEDGEHOG_MODE_ARM, native_selection=selection)
+```
+
+The selection retains the loaded handle. Each call to `identity()` returns a
+copy containing the file name, byte size, and SHA-256. Engine creation checks
+the selected file stamp and handle mapping again before configuring the engine
+and uses that handle directly. `NativeBackend.create` also accepts
+`native_selection`. Clock and CPU configuration are supplied during engine
+creation. The one-native-engine-per-process rule still applies.
+
+## AArch32-only Cortex-A32
+
+An ARM TCG-enabled native build provides `cpu_type="cortex-a32"` (r0p1).
+Select it explicitly; the default ARM CPU is unchanged:
+
+```python
+from qemu.hedgehog import Hedgehog, HEDGEHOG_ARCH_ARM, HEDGEHOG_MODE_ARM
+
+emu = Hedgehog(HEDGEHOG_ARCH_ARM, HEDGEHOG_MODE_ARM,
+               cpu_type="cortex-a32", machine_type="none")
+```
+
+This is an Armv8-A processor that executes A32 and T32 at every implemented
+exception level. It does not expose AArch64 execution. QEMU's ARM translator
+executes the instruction families, including acquire/release and exclusive
+loads/stores, SIMD/FP and CRC/crypto; Hedgehog adds no instruction allowlist or
+per-opcode fallback. A PC with bit zero set selects Thumb using the existing
+`qemu_set_pc` API. Native CPU identity is available through
+`qemu_arm_cpu_identity`, and guest MRC/VMRS instructions read the model's IDs.
+
+The model uses the public
+[Cortex-A32 r0p1 TRM](https://documentation-service.arm.com/static/5e7dc46c0f58e41431c8f07d)
+and [SIMD/FP TRM](https://documentation-service.arm.com/static/5e7dca11cbfe76649ba525c5).
+It selects one legal cache configuration: 32 KiB four-way data L1, 32 KiB
+two-way instruction L1, and 256 KiB eight-way unified L2, with 64-byte lines.
+FP/NEON and crypto are present by default. `vfp=off,neon=off` removes FP/SIMD;
+there is no independently selectable D16 register-bank option. The optional
+integrated GIC system-register interface and ETM are absent and their ID fields
+report that choice. IRQ pins remain usable with an external interrupt model.
+
+The model covers functional CPU behavior. Cache timing, power retention and
+physical debug are outside its scope. QEMU handles memory translation,
+exceptions and exclusive reservations. The embedding application supplies
+devices, memory mappings and notifications for external RAM writes.
+
+The model's r0p1 FPSID is 0x41034011. Guest VMRS, GDB and
+`qemu_aarch32_fp_access_state` expose the Armv8 FPEXC reserved-one bits [10:8]
+consistently; only EN is writable/stored. The generic timer defaults to QEMU's
+current 1 GHz frequency; callers can select the existing cntfrq CPU property.
+
+Existing AArch32 register, security, vector and FP access APIs apply.
+Use [AArch32 CPU checkpoints](#complete-native-aarch32-cpu-checkpoints) to
+save and restore banked and system registers. The separate
+`qemu_restore_arm_execution_state` API supports AArch64 only.
+
+Native regression coverage is in `python/tests/test_hedgehog_native_cortex_a32.py`.
+Build an ARM-enabled Hedgehog backend, select its exact path through
+`QEMU_HEDGEHOG_BACKEND_LIBRARY`, and run that file with `PYTHONPATH=python`.
+Each native case uses a fresh process and synthetic architectural instructions.
+These tests establish the exercised behavior, not exhaustive ISA conformance.
 
 ## Memory API
 
@@ -337,6 +415,12 @@ queued safe CPU work between execution intervals. This is required for guest
 operations such as broadcast TLB maintenance, which queue CPU work even when
 only one standalone CPU is present.
 
+With a configured deterministic clock, finite execution does not charge a
+debug exit that retired no instruction, such as IRQ entry or an aborted
+single-step. The instruction counter remains the progress authority; hooks
+observe instruction attempts and can repeat when native execution retries.
+See QEMU's [instruction-counting model](https://www.qemu.org/docs/master/devel/tcg-icount.html).
+
 Standalone execution also owns QEMU's shared virtual clock. The clock starts
 when a direct run begins and freezes when the last active standalone run ends,
 including a halt, instruction budget, exception, or asynchronous stop. Creating
@@ -533,6 +617,17 @@ emu.hook_del(write_handle)
 
 Optional `begin` and `end` arguments restrict the hook to a guest address
 range. Both default to the entire address space.
+
+Code/block ranges are merged per hook family and filtered natively when the
+library exports `hedgehog_backend_set_exec_hook_ranges`. Nonmatching PCs then
+avoid Python callbacks; older libraries retain Python filtering. Coverage
+keeps its required global observations, and overlapping callbacks still run
+in registration order. Range or hook changes take effect at the next dispatch;
+the current callback list remains a snapshot.
+
+The C setter accepts sorted, disjoint inclusive `HedgehogExecHookRange` pairs;
+zero pairs clear the filter. Configure it while stopped or from the active
+run's callback thread. Invalid ranges leave the previous filter unchanged.
 
 Hook return behavior:
 
@@ -1317,3 +1412,201 @@ exceeds the counter width. The SDK uses exact integer arithmetic. Resets clear
 pending entries without inventing completions; reconnect clears the counted
 history. These are necessary admission bounds, not reconstruction of an
 unretained event trace or proof of whole-machine checkpoint coherence.
+
+### AArch32 floating-point access state
+
+`VMRS` and `VMSR` execute through the native CPU implementation. An Undefined
+exception can indicate denied architectural access, even for an implemented
+instruction. In nonsecure A32 state with A32 EL3, NSACR controls whether
+CPACR can grant CP10/CP11 access. Most FP operations additionally require
+FPEXC.EN; privileged access to FPEXC itself does not require that bit.
+See the [Arm floating-point programmer's model](https://documentation-service.arm.com/static/5e8f07c588295d1e18d3b59f).
+
+`qemu_set_aarch32_nsacr(value)` supplies a caller-selected unsigned 32-bit
+NSACR value before execution, on an A/R-profile A32 CPU with EL3. There is no
+automatic permission grant and the API rejects changes once execution starts.
+It does not change CPACR, FPEXC, guest instructions, or architectural privilege
+checks. Startup policy belongs to the embedding application.
+
+`qemu_aarch32_fp_access_state()` returns the actual native `nsacr`, `cpacr`
+and `fpexc` values without modifying them. These values help distinguish
+instruction support from permission and enable-state failures. The synthetic
+native regression tests check allowed and denied access, secure/nonsecure
+state, real floating-point arithmetic, CPACR read masking, and setup rejection.
+
+## Complete native AArch32 CPU checkpoints
+
+`qemu_aarch32_cpu_state() -> bytes` captures a stopped AArch32-only VMSA CPU.
+`qemu_validate_aarch32_cpu_state(token) -> bool` preflights a historical token
+without changing live CPU state. `qemu_restore_aarch32_cpu_state(token) -> bool`
+restores it after the process-global native clock has been restored to the
+captured time. Every operation requires the whole standalone CPU group stopped,
+with no native CPU work or reset pending. M-profile, PMSA/MPU CPUs,
+AArch64-capable CPUs and attached native interrupt-controller CPU interfaces
+are explicitly rejected.
+
+`qemu_aarch32_cpu_state_view(token)` first performs the same complete native
+validation, then returns detached GPR/CPSR, physical IRQ, wait/power/exception
+latches and captured clock fields for cross-checking enclosing metadata. Its
+`registers` mapping uses `r0` through `r12`, `sp`, `lr`, `pc`, `cpsr`; `irq_line`
+is the physical IRQ input level. The view describes the historical token,
+never current state. Only the matching SDK/native schema is accepted; clients
+must keep the token opaque and retain their library/configuration admission.
+
+`qemu_aarch32_instruction_view()` returns only the stopped CPU's current ARM
+or Thumb instruction: `pc`, `thumb`, `length` (2 or 4), raw `bytes` and one
+`physical_addresses` entry per byte. Native execute translation enforces the
+current CPU's permissions. `qemu_aarch32_ram_word_view(address)` returns one
+aligned four-byte virtual word using native data-read permissions. Addresses
+must fit AArch32. Both APIs require RAM-backed page tables and final bytes;
+device or missing memory is rejected before a device read callback. Returned
+physical addresses name the CPU's physical bus after architectural translation;
+an optional native IOMMU may then route them to the shared RAMBlock.
+
+These are bounded observations, not guest instructions or a disassembly API.
+They do not raise a guest exception, fill its TLB, update table access flags,
+clear reservations, advance the clock or change architectural state. Native
+IOMMU translation callbacks may still record their ordinary observational route
+receipts; they must not invent a successful route. The enclosing owner retains
+group admission and source/physical-view identity checks.
+
+Native maintenance may briefly remain queued after a run. A caller that has
+not requested a reset may boundedly retry the exact pending-work rejection,
+allowing the native worker to finish; it must not execute a dummy guest
+instruction to manufacture a checkpoint boundary.
+
+The opaque token contains current and banked GPRs/SPSRs, CPSR/single-step state,
+both security banks of the QEMU raw CPREG catalogue (including CP15/MMU,
+exception vectors, debug, FP access and PMU), FP/SIMD register/control/status,
+pending exceptions, native exclusive reservations, IRQ input/request latches,
+event/wait/power state, and all generic-timer/PMU/WFxT deadline records. Native
+RAM-monitor reservation spans are included and checked against the exact RAM
+topology. It serializes canonical integers, never host pointers, C padding,
+host debug objects or Python reconstructions of register banks.
+
+Native coherent-RAM write notification may skip canonical address lookup and
+the per-CPU monitor scan when a derived group cache proves that no tracked
+reservation can exist. Every exclusive-load record and successful historical
+CPU-state restoration conservatively rearms the cache. Only a complete native
+monitor scan clears it; CLREX, exception or reset can leave a harmless stale
+positive until that scan. The cache is not architectural/checkpoint state.
+Existing group admission serializes reservation creation, RAM writes and
+restoration. RAM observers still receive every completed event in order, and
+dirty tracking, code invalidation, native clock and IRQ behavior are unchanged.
+
+The schema, CPU configuration, native register catalogue, memory topology,
+length/checksum, modes, latches, FP state and timer shapes are checked before
+any live restore. Native raw-register validation uses detached CPU storage,
+private timer lists and disconnected IRQ outputs/EL hooks; it never realizes
+or registers a CPU, runs guest instructions or dispatches a timer.
+
+This is an exact native cohort checkpoint, not a cross-version migration
+format. The enclosing checkpoint must separately bind the **actual loaded
+native library hash, source/configuration cohort and RAM identity** before
+calling validation or restore. The token's schema/configuration digest does
+not authenticate a native library. RAM bytes, the single shared clock,
+per-CPU host control/accounting tokens, and device/host event queues remain
+separate snapshot owners. Restore the shared clock once, restore RAM/device
+state and every admitted CPU token with all CPUs stopped, then restore host
+control/event queues before resuming execution.
+
+`qemu_reset_cpu()` synchronously applies the selected CPU's configured native
+reset at the same stopped-group boundary. It retains RAM, the process-global
+clock and the lifetime per-CPU instruction cursor. A historical reset token
+cannot substitute for reset at a different clock. Queued work, reset and
+power-transition conflicts reject before mutation.
+
+Cortex-A32's model-owned `CPUACTLR` and `CPUECTLR` use the r0p1 TRM's reset
+values, register encodings and RES0 masks. They participate in native CPREG
+checkpointing. TCG supplies coherent functional memory without physical cache
+lines, issue pipelines, retention circuits or cache-RAM ECC fault injection;
+these controls do not establish cycle, power or ECC-error fidelity.
+
+### Per-CPU physical views and canonical RAM
+
+Standalone `cpu_configs` may select `address_space='private'` for a CPU before
+realization. Omitted or `'shared'` entries keep the original group physical root.
+Each borrowed CPU handle's memory methods operate on its selected root. A private
+root may map different bytes and MMIO at the same physical address without
+changing the other CPUs' maps. The group still owns CPU lifetime and one clock;
+callers execute handles serially under their existing coordinator.
+
+`cpu.mem_map_alias(address, size, source_cpu=owner,
+source_address=canonical_address)` aliases an entire existing native RAM span in
+the same group. It shares the RAMBlock and preserves native instruction fetch,
+stage-1 translation, dirty tracking and atomic operations. An alias cannot cover
+MMIO or an unmapped span, and must be declared before any group CPU executes.
+Remove aliases before unmapping their canonical storage. `mem_map_ptr` can bind
+a stable caller-owned buffer; the caller must keep its allocation alive and
+unresized until all aliases have been removed.
+
+`cpu.mem_map_iommu(address, size, target_cpu=owner, identity='controller-v1',
+translate=callback)` declares a page-aligned physical bus aperture. QEMU calls
+`callback(bus_address, access)` with access 0 for a full permission query, 1 for
+read or 2 for write. Return `(physical_page_base, page_size, permissions)` or
+`None` to deny. Permissions are read 1/write 2. The page size must be a power of
+two of at least 4096 bytes; the complete source page must fit inside the aperture.
+Translation reaches the target CPU's native address space and RAMBlock rather
+than an MMIO copy. The callback identity is part of the topology; the caller's
+source/configuration cohort must bind the actual controller implementation and
+its saved state.
+
+Controller/PTE changes require `cpu.qemu_invalidate_memory_view()` before the
+next admitted CPU slice, and at modeled controller invalidation boundaries.
+This invalidates IOMMU notifications and native TLB entries, so translations are
+read again. The call accepts a stopped group or the current owner's I/O boundary
+with its peer stopped. It never schedules a second CPU or charges time.
+
+`owner.qemu_set_coherent_ram(True)` selects the address-qualified functional
+exclusive policy before any execution. Successful native exclusive loads retain
+the canonical RAM span in native CPU state. Completed scalar/AdvSIMD softmmu RAM
+stores and successful native atomic updates invalidate overlapping reservations
+across aliases, including same-value stores. Unrelated byte spans retain their
+reservations. `mem_write` automatically notifies; a completed direct mutation
+of a bound host buffer requires `qemu_notify_ram_write(address,size)` under the
+same serialized admission. The notification also marks dirty storage and
+invalidates translated code. Reads do not clear reservations. Existing explicit
+`qemu_clear_exclusive_reservation` remains available with its original contract.
+Setup rejects SVE/SME and M-profile configurations because their direct memory
+helpers are outside this completion contract. Native DC ZVA completion is
+covered. This functional policy is not a cache, SMP or silicon reservation-granule model.
+
+`cpu.qemu_connect_ram_access_observer(callback)` binds observation before
+execution. Completed native RAM accesses report version/size, source `cpu_index`,
+CPU `physical_address` (the bus address before the setup IOMMU), canonical
+`ram_address`, byte `length` and `is_write`. Translation queries are not completed
+transfer events. MMIO callbacks remain the authoritative device operations.
+Observer exceptions are diagnostic, available via
+`qemu_ram_access_observer_errors()`, and cannot undo a completed guest access.
+Checked native MMIO callbacks return transaction failure on a Python exception;
+native run methods propagate the original exception after the stopped boundary.
+IOMMU callback exceptions deny the route and propagate at that boundary too.
+
+`qemu_memory_topology()` returns a 32-byte SHA256 token binding CPU/root links,
+RAM backing allocation offsets, aliases, MMIO spans, aperture identities and
+coherence selection. It owns no bytes or clock. Bind it into CPU/cohort packets
+before restoring architectural state; a different native RAM allocation layout
+is incompatible. A32 opaque CPU state already includes this token and its true
+reservation state. RAM and clock remain separate owner tokens.
+
+
+## Read-only AArch32 token fault diagnostics
+
+`qemu_aarch32_cpu_state_diagnostics(token)` validates the complete stopped-CPU
+checkpoint envelope with the same native CPU/configuration and memory topology,
+then reads SDK-owned schema fields without restoring or executing that token.
+It is a detached historical view, not a live register query.
+
+The returned `active` fields distinguish the actual current-mode SP/LR/SPSR
+from `banked_shadows`. Saved shadow slots can be stale for the active bank;
+they must not replace the active values. `cp15_registers` carries exact CP15
+encoding identities. Explicit migration-storage aliases identify the backing
+catalogue record and transformation; unavailable mappings remain unavailable.
+The CPREG values are token storage observations. The fault-status/address pairs
+are tested against native A32 MRC reads in secure and nonsecure exception entry.
+
+The reader preserves the token, CPU control state and shared virtual clock.
+The native validator rejects corrupt or incompatible tokens. A checkpoint
+alone cannot establish fault order or whether an exception handler returned.
+The enclosing runtime must still admit the precise source/native/RAM cohort
+and arrange stopped access, as for the opaque checkpoint itself.

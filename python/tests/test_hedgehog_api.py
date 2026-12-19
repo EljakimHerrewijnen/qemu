@@ -47,6 +47,7 @@ class FakeBackend:
         self.serial_backends: Dict[int, str] = {}
         self.poll_calls: List[bool] = []
         self.aarch64_reset_states: List[Tuple[int, bool]] = []
+        self.aarch32_fp_access = {'nsacr': 0, 'cpacr': 0, 'fpexc': 0}
         self.aarch64_cp_regs: List[Tuple[int, int, int, int, int, int, bool, bool, int]] = []
         self.aarch64_cp_reg_values: List[Tuple[int, int, int, int, int, int, int]] = []
         self.events: List[Tuple[object, ...]] = []
@@ -95,6 +96,40 @@ class FakeBackend:
         if ptr <= 0:
             return False
         self._mapped.append((addr, size))
+        return True
+
+    def private_address_space(self) -> bool:
+        return True
+
+    def map_ram_alias(self, name, addr, size, source, source_addr) -> bool:
+        self.events.append(('ram-alias', addr, size, source, source_addr))
+        self._mapped.append((addr, size))
+        return True
+
+    def map_iommu(self, identity, addr, size, target, translate) -> bool:
+        self.events.append(('iommu', identity, addr, size, target, translate))
+        return True
+
+    def invalidate_memory_view(self) -> bool:
+        self.events.append(('invalidate-view',))
+        return True
+
+    def set_coherent_ram(self, enabled) -> bool:
+        self.events.append(('coherent-ram', enabled))
+        return True
+
+    def notify_ram_write(self, addr, size) -> bool:
+        self.events.append(('ram-write', addr, size))
+        return True
+
+    def memory_topology(self) -> bytes:
+        return bytes(32)
+
+    def ram_access_observer_errors(self) -> Tuple[str, ...]:
+        return ()
+
+    def set_ram_access_observer(self, observer) -> bool:
+        self.events.append(('ram-observer', observer))
         return True
 
     def map_mmio(
@@ -197,6 +232,31 @@ class FakeBackend:
 
     def restore_arm_execution_state(self, state: Dict[str, int]) -> bool:
         self.restored_arm_execution_state = dict(state)
+        return True
+
+    def aarch32_cpu_state(self) -> bytes:
+        return b'native-aarch32-checkpoint'
+
+    def validate_aarch32_cpu_state(self, state: bytes) -> bool:
+        self.events.append(('validate_aarch32_cpu_state', state))
+        return True
+
+    def aarch32_cpu_state_view(self, state: bytes) -> Dict[str, object]:
+        self.events.append(('aarch32_cpu_state_view', state))
+        return {'version': 1, 'pc': 4, 'irq_line': False}
+
+    def aarch32_instruction_view(self) -> Dict[str, object]:
+        return {'version': 1, 'pc': 4, 'bytes': b'\x00' * 4}
+
+    def aarch32_ram_word_view(self, address: int) -> Dict[str, object]:
+        return {'version': 1, 'address': address, 'bytes': b'\x11' * 4}
+
+    def restore_aarch32_cpu_state(self, state: bytes) -> bool:
+        self.events.append(('restore_aarch32_cpu_state', state))
+        return True
+
+    def reset_cpu(self) -> bool:
+        self.events.append(('reset_cpu',))
         return True
 
     def clear_exclusive_reservation(self) -> bool:
@@ -331,6 +391,13 @@ class FakeBackend:
     def poll_events(self, block: bool) -> int:
         self.poll_calls.append(block)
         return 1
+
+    def set_aarch32_nsacr(self, value: int) -> None:
+        self.events.append(('aarch32_nsacr', value))
+        self.aarch32_fp_access['nsacr'] = value
+
+    def aarch32_fp_access_state(self) -> Dict[str, int]:
+        return dict(self.aarch32_fp_access)
 
     def set_aarch64_reset_state(self, current_el: int, secure: bool) -> bool:
         self.aarch64_reset_states.append((current_el, secure))
@@ -907,6 +974,28 @@ def test_aarch64_reset_state_delegates_to_backend() -> None:
     uc.close()
 
 
+def test_aarch32_fp_access_delegates_without_enabling_other_registers() -> None:
+    backend = FakeBackend()
+    uc = Hedgehog(HEDGEHOG_ARCH_ARM64, HEDGEHOG_MODE_ARM, backend=backend)
+    uc.qemu_set_aarch32_nsacr(0xC00)
+    assert backend.events == [('aarch32_nsacr', 0xC00)]
+    observed = uc.qemu_aarch32_fp_access_state()
+    assert observed == {'nsacr': 0xC00, 'cpacr': 0, 'fpexc': 0}
+    observed['nsacr'] = 0
+    assert uc.qemu_aarch32_fp_access_state()['nsacr'] == 0xC00
+    uc.close()
+
+
+@pytest.mark.parametrize('value', [-1, 1 << 32, True, False, None, '3072', 1.5])
+def test_aarch32_nsacr_invalid_input_never_reaches_backend(value) -> None:
+    backend = FakeBackend()
+    uc = Hedgehog(HEDGEHOG_ARCH_ARM64, HEDGEHOG_MODE_ARM, backend=backend)
+    with pytest.raises(HedgehogError, match='unsigned 32-bit'):
+        uc.qemu_set_aarch32_nsacr(value)
+    assert backend.events == []
+    uc.close()
+
+
 def test_aarch64_cpreg_configuration_delegates_to_backend() -> None:
     backend = FakeBackend()
     uc = Hedgehog(HEDGEHOG_ARCH_ARM64, HEDGEHOG_MODE_ARM, backend=backend)
@@ -1059,6 +1148,8 @@ def _make_fake_native_library() -> SimpleNamespace:
         hedgehog_backend_connect_cpu_reset_observer=_FakeNativeFunction(True),
         hedgehog_backend_request_cpu_reset=_FakeNativeFunction(True),
         hedgehog_backend_set_aarch64_reset_state=_FakeNativeFunction(True),
+        hedgehog_backend_set_aarch32_nsacr=_FakeNativeFunction(True),
+        hedgehog_backend_aarch32_fp_access_state=_FakeNativeFunction(True),
         hedgehog_backend_add_aarch64_cp_reg=_FakeNativeFunction(True),
         hedgehog_backend_set_aarch64_cp_reg_value=_FakeNativeFunction(True),
         hedgehog_backend_free=_FakeNativeFunction(None),
@@ -1090,6 +1181,12 @@ def test_configure_library_api_configures_stop_signature() -> None:
     assert fake_lib.hedgehog_backend_set_invalid_mem_diagnostic_capture.restype is ctypes.c_bool
     assert fake_lib.hedgehog_backend_get_last_invalid_mem_diagnostic.restype is ctypes.c_bool
     assert fake_lib.hedgehog_backend_set_aarch64_reset_state.restype is ctypes.c_bool
+    assert fake_lib.hedgehog_backend_set_aarch32_nsacr.argtypes == [
+        ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p)]
+    assert fake_lib.hedgehog_backend_set_aarch32_nsacr.restype is ctypes.c_bool
+    assert fake_lib.hedgehog_backend_aarch32_fp_access_state.argtypes == [
+        ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_void_p)]
+    assert fake_lib.hedgehog_backend_aarch32_fp_access_state.restype is ctypes.c_bool
     assert fake_lib.hedgehog_backend_add_aarch64_cp_reg.restype is ctypes.c_bool
     assert fake_lib.hedgehog_backend_set_aarch64_cp_reg_value.restype is ctypes.c_bool
     assert fake_lib.hedgehog_backend_set_instruction_marker_aarch64_gpr_filter.argtypes == [
@@ -1206,6 +1303,82 @@ def test_legacy_arm_diagnostics_omit_unavailable_extended_state() -> None:
     assert 'ttbr0_el1' not in diagnostics
     assert 'sctlr_el1' not in diagnostics
     assert 'tpidr_el1' not in diagnostics
+    backend.close()
+
+
+def test_complete_aarch32_checkpoint_and_stopped_reset_delegate() -> None:
+    backend = FakeBackend()
+    uc = Hedgehog(HEDGEHOG_ARCH_ARM64, HEDGEHOG_MODE_ARM, backend=backend)
+    state = uc.qemu_aarch32_cpu_state()
+    assert state == b'native-aarch32-checkpoint'
+    assert uc.qemu_validate_aarch32_cpu_state(state)
+    assert uc.qemu_restore_aarch32_cpu_state(state)
+    uc.qemu_reset_cpu()
+    assert backend.events == [
+        ('validate_aarch32_cpu_state', state),
+        ('restore_aarch32_cpu_state', state), ('reset_cpu',)]
+    uc.close()
+
+
+def test_stopped_aarch32_views_delegate_without_restore_or_run() -> None:
+    backend = FakeBackend()
+    uc = Hedgehog(HEDGEHOG_ARCH_ARM64, HEDGEHOG_MODE_ARM, backend=backend)
+    state = uc.qemu_aarch32_cpu_state()
+    assert uc.qemu_aarch32_cpu_state_view(state)['pc'] == 4
+    assert uc.qemu_aarch32_instruction_view()['bytes'] == b'\x00' * 4
+    assert uc.qemu_aarch32_ram_word_view(0x1000)['bytes'] == b'\x11' * 4
+    assert backend.events == [('aarch32_cpu_state_view', state)]
+    uc.close()
+
+
+@pytest.mark.parametrize('address', [-1, 1, 1 << 32, True, None, '0'])
+def test_native_aarch32_word_view_rejects_bad_address_before_ffi(address) -> None:
+    library = _make_fake_native_library()
+    library.hedgehog_backend_aarch32_ram_word_view = _FakeNativeFunction(True)
+    backend = NativeBackend(library, 0x1234)
+    with pytest.raises(HedgehogError, match='aligned uint32'):
+        backend.aarch32_ram_word_view(address)
+    assert not library.hedgehog_backend_aarch32_ram_word_view.calls
+    backend.close()
+
+
+@pytest.mark.parametrize('state', [b'', bytearray(b'abc'), 'abc', None])
+def test_native_aarch32_checkpoint_rejects_nonbytes_before_ffi(state) -> None:
+    library = _make_fake_native_library()
+    library.hedgehog_backend_validate_aarch32_cpu_state = _FakeNativeFunction(True)
+    library.hedgehog_backend_restore_aarch32_cpu_state = _FakeNativeFunction(True)
+    backend = NativeBackend(library, 0x1234)
+    for operation in (backend.validate_aarch32_cpu_state,
+                      backend.restore_aarch32_cpu_state):
+        with pytest.raises(HedgehogError, match='bounded bytes'):
+            operation(state)
+    assert not library.hedgehog_backend_validate_aarch32_cpu_state.calls
+    assert not library.hedgehog_backend_restore_aarch32_cpu_state.calls
+    backend.close()
+
+
+def test_native_aarch32_checkpoint_keeps_native_bytes_opaque() -> None:
+    library = _make_fake_native_library()
+    token = b'\x00native\xffstate\x00'
+    def capture(_handle, data, capacity, size, _error):
+        size._obj.value = len(token)
+        if data is not None:
+            assert capacity == len(token)
+            data[:] = token
+        return True
+    library.hedgehog_backend_aarch32_cpu_state = capture
+    library.hedgehog_backend_validate_aarch32_cpu_state = _FakeNativeFunction(True)
+    library.hedgehog_backend_restore_aarch32_cpu_state = _FakeNativeFunction(True)
+    library.hedgehog_backend_reset_cpu = _FakeNativeFunction(True)
+    backend = NativeBackend(library, 0x1234)
+    assert backend.aarch32_cpu_state() == token
+    assert backend.validate_aarch32_cpu_state(token)
+    assert backend.restore_aarch32_cpu_state(token)
+    assert backend.reset_cpu()
+    for function in (library.hedgehog_backend_validate_aarch32_cpu_state,
+                     library.hedgehog_backend_restore_aarch32_cpu_state):
+        arguments = function.calls[0]
+        assert bytes(arguments[1]) == token and arguments[2] == len(token)
     backend.close()
 
 
@@ -1438,6 +1611,134 @@ def test_native_identity_rejects_unavailable_mapping_metadata(
         module._load_native_library(str(path))
 
 
+@pytest.fixture
+def strict_library(monkeypatch, tmp_path):
+    from qemu.hedgehog import backend as module
+
+    path = tmp_path / 'selected.so'
+    path.write_bytes(b'native image')
+    fake = _make_fake_native_library()
+    attempts = []
+
+    def load(candidate):
+        attempts.append(candidate)
+        return fake
+
+    def unexpected_discovery(*args):
+        pytest.fail('strict selection invoked legacy discovery')
+
+    monkeypatch.setenv('QEMU_HEDGEHOG_BACKEND_LIBRARY', str(tmp_path / 'alternative.so'))
+    monkeypatch.setattr(module, '_packaged_library_candidates', unexpected_discovery)
+    monkeypatch.setattr(module.ctypes.util, 'find_library', unexpected_discovery)
+    monkeypatch.setattr(module.ctypes, 'CDLL', load)
+    stat = path.stat()
+    monkeypatch.setattr(module, '_native_loaded_file_id', lambda lib: (stat.st_dev, stat.st_ino))
+    monkeypatch.setattr(module, '_NATIVE_BACKEND_PROCESS_SINGLETON', None)
+    return module, path, fake, attempts
+
+
+@pytest.mark.parametrize('failure, message', [
+    ('missing', 'cannot load explicit native library'),
+    ('load', 'fixture loader error'),
+    ('unavailable', 'mapping identity is unavailable'),
+    ('mismatch', 'mapping differs'),
+    ('drift', 'changed while loading'),
+])
+def test_strict_native_selection_fails_without_fallback(strict_library, monkeypatch, failure, message):
+    from qemu.hedgehog import NativeLibrarySelection
+
+    module, path, fake, attempts = strict_library
+    if failure == 'missing':
+        path.unlink()
+    elif failure in ('unavailable', 'mismatch'):
+        mapped = None if failure == 'unavailable' else (0, 0)
+        monkeypatch.setattr(module, '_native_loaded_file_id', lambda lib: mapped)
+    elif failure in ('load', 'drift'):
+        def load(candidate):
+            attempts.append(candidate)
+            if failure == 'load':
+                raise OSError('fixture loader error')
+            path.write_bytes(b'changed during load')
+            return fake
+
+        monkeypatch.setattr(module.ctypes, 'CDLL', load)
+
+    with pytest.raises(HedgehogError, match=message):
+        NativeLibrarySelection(str(path))
+    assert attempts == ([] if failure == 'missing' else [str(path)])
+    assert not fake.hedgehog_backend_initialize.calls
+
+
+@pytest.mark.parametrize('drift, message', [
+    ('file', 'changed before reuse'),
+    ('mapping', 'mapping identity is unavailable'),
+    ('mismatch', 'mapping differs'),
+])
+def test_strict_native_selection_rejects_drift_before_engine(
+    strict_library, monkeypatch, drift, message,
+):
+    from qemu.hedgehog import NativeLibrarySelection
+
+    module, path, fake, attempts = strict_library
+    selection = NativeLibrarySelection(str(path))
+    if drift == 'file':
+        path.write_bytes(b'changed after selection')
+    else:
+        mapped = None if drift == 'mapping' else (0, 0)
+        monkeypatch.setattr(module, '_native_loaded_file_id', lambda lib: mapped)
+
+    with pytest.raises(HedgehogError, match=message):
+        NativeBackend.create('synthetic-cpu', native_selection=selection)
+    assert attempts == [str(path)]
+    assert not fake.hedgehog_backend_initialize.calls
+
+
+def test_strict_native_selection_reuses_handle_and_preserves_configuration(strict_library, monkeypatch):
+    import hashlib
+    import json
+    from qemu.hedgehog import NativeLibrarySelection
+
+    module, path, fake, attempts = strict_library
+    fake.hedgehog_backend_configure_deterministic_clock = _FakeNativeFunction(True)
+    fake.hedgehog_backend_new_cpus = _FakeNativeFunction(0x1234)
+    monkeypatch.setattr(module, '_configure_library_api', lambda lib: None)
+    monkeypatch.setattr(module, '_call_bool_with_error',
+                        lambda lib, func, *args: (bool(func(*args)), None))
+    monkeypatch.setattr(module, '_call_pointer_with_error',
+                        lambda lib, func, *args: (int(func(*args)), None))
+    monkeypatch.chdir(path.parent)
+    selection = NativeLibrarySelection(path.name)
+    expected = {'name': path.name, 'size': path.stat().st_size,
+                'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
+    assert selection.identity() == expected
+    selection.identity()['sha256'] = 'changed'
+    assert selection.identity() == expected
+    assert not fake.hedgehog_backend_new_cpus.calls
+    assert not fake.hedgehog_backend_configure_deterministic_clock.calls
+
+    with pytest.raises(HedgehogError, match='excludes library_path'):
+        NativeBackend.create('synthetic-cpu', library_path=str(path), native_selection=selection)
+    with pytest.raises(HedgehogError, match='excludes backend'):
+        Hedgehog(HEDGEHOG_ARCH_ARM64, HEDGEHOG_MODE_ARM, backend=FakeBackend(),
+                 native_selection=selection)
+
+    monkeypatch.chdir(path.parent.parent)
+    emu = Hedgehog(
+        HEDGEHOG_ARCH_ARM64, HEDGEHOG_MODE_ARM, cpu_type='synthetic-cpu',
+        native_selection=selection,
+        deterministic_clock={'domain_id': 7, 'epoch': 3, 'shift': 2},
+        cpu_configs=[{'cpu_type': 'synthetic-cpu'}],
+    )
+    assert emu._backend._lib is fake
+    assert emu.qemu_native_library_identity() == expected
+    assert fake.hedgehog_backend_configure_deterministic_clock.calls == [(7, 3, 2)]
+    assert json.loads(fake.hedgehog_backend_new_cpus.calls[0][0])[0]['cpu_type'] == 'synthetic-cpu'
+    emu.close()
+    with pytest.raises(HedgehogError, match='only be initialized once per process'):
+        NativeBackend.create('synthetic-cpu', native_selection=selection)
+    assert attempts == [str(path)]
+
+
 def test_native_backend_operations_fail_after_close() -> None:
     fake_lib = _make_fake_native_library()
     backend = NativeBackend(fake_lib, 0x1234)
@@ -1556,3 +1857,41 @@ def test_observer_facade_preserves_native_backend_ownership():
     assert status['sequence']==9 and status['present'] is False
     with pytest.raises(TypeError):status['present']=True
     h.close()
+
+
+def test_memory_view_public_forwarding_and_validation():
+    from qemu.hedgehog.backend import _cpu_configuration_argument
+    backend = FakeBackend()
+    emulator = Hedgehog(HEDGEHOG_ARCH_ARM64, 0, backend=backend)
+    source = Hedgehog(HEDGEHOG_ARCH_ARM64, 0, backend=FakeBackend())
+    translate = lambda address, access: (0x10000, 0x1000, 3)
+    observer = lambda event: None
+    emulator.mem_map_alias(0x1000, 0x1000, source_cpu=source, source_address=0)
+    emulator.mem_map_iommu(0x2000, 0x1000, target_cpu=source,
+                           identity='synthetic-controller', translate=translate)
+    emulator.qemu_set_coherent_ram()
+    emulator.qemu_invalidate_memory_view()
+    emulator.qemu_notify_ram_write(0x1000, 4)
+    emulator.qemu_connect_ram_access_observer(observer)
+    assert emulator.qemu_memory_topology() == bytes(32)
+    assert ('ram-alias', 0x1000, 0x1000, source._backend, 0) in backend.events
+    assert ('iommu', 'synthetic-controller', 0x2000, 0x1000, source._backend, translate) in backend.events
+    assert ('coherent-ram', True) in backend.events
+    assert ('ram-write', 0x1000, 4) in backend.events
+    before = tuple(backend.events)
+    for action in (lambda: emulator.qemu_set_coherent_ram(1),
+                   lambda: emulator.qemu_notify_ram_write(-1,4),
+                   lambda: emulator.mem_map_alias(0,0,source_cpu=source,source_address=0),
+                   lambda: emulator.mem_map_iommu(1,0x1000,target_cpu=source,
+                           identity='synthetic',translate=translate)):
+        with pytest.raises(HedgehogError):
+            action()
+    assert tuple(backend.events) == before
+    configs = _cpu_configuration_argument(
+        [{'cpu_type': 'peer', 'address_space': 'private'}], 'primary')
+    assert configs[0]['cpu_type'] == 'peer'
+    assert configs[0]['address_space'] == 'private'
+    with pytest.raises(HedgehogError):
+        _cpu_configuration_argument([{'address_space': 'invalid'}], 'primary')
+    emulator.close()
+    source.close()

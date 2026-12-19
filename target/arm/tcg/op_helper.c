@@ -401,7 +401,8 @@ void HELPER(wfi)(CPUARMState *env, uint32_t insn_len)
     }
 
     hedgehog_exec_hook_cpu_wait(
-        cs, HEDGEHOG_CPU_WAIT_WFI, env->pc, arm_current_el(env));
+        cs, HEDGEHOG_CPU_WAIT_WFI,
+        env->aarch64 ? env->pc : env->regs[15], arm_current_el(env));
     qatomic_set(&env->halt_reason, HALT_WFI);
     cs->exception_index = EXCP_HLT;
     cs->halted = 1;
@@ -1561,3 +1562,21 @@ void HELPER(vesb)(CPUARMState *env)
         cpu_reset_interrupt(env_cpu(env), CPU_INTERRUPT_VSERR);
     }
 }
+
+#ifndef CONFIG_USER_ONLY
+void HELPER(hedgehog_exclusive_ram)(CPUARMState *env, uint64_t addr,
+    uint32_t size, uint32_t mmu_idx)
+{
+#ifndef CONFIG_USER_ONLY
+    void *host = NULL;
+    CPUTLBEntryFull *full;
+    probe_access_full(env, addr, size, MMU_DATA_LOAD, mmu_idx,
+                      true, &host, &full, 0);
+    if (!host && full) {
+        host = hedgehog_exec_hook_ram_pointer(env_cpu(env),
+            full->phys_addr + (addr & ~TARGET_PAGE_MASK), size, false);
+    }
+    hedgehog_exec_hook_record_exclusive_ram(env_cpu(env), host, size);
+#endif
+}
+#endif

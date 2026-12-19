@@ -19,6 +19,7 @@
 #include "qemu/target-info-qom.h"
 #include "qemu/timer.h"
 #include "qom/object.h"
+#include "qom/qom-qobject.h"
 #include "qapi/error.h"
 #include "qobject/qjson.h"
 #include "qobject/qdict.h"
@@ -32,7 +33,10 @@
 #include "hw/core/sysbus.h"
 #include "hw/core/irq.h"
 #include "accel/tcg/cpu-loop.h"
+#include "accel/tcg/iommu.h"
 #include "exec/cpu-common.h"
+#include "exec/cputlb.h"
+#include "exec/translation-block.h"
 #include "exec/cpu-interrupt.h"
 #include "exec/gdbstub.h"
 #include "exec/icount.h"
@@ -54,6 +58,8 @@
 #include "system/memory-internal.h"
 #include "hedgehog-mmio-device.h"
 #include "hedgehog-internal.h"
+#include "hedgehog-iommu.h"
+#include "system/ramblock.h"
 
 typedef struct HedgehogInitState {
     bool runtime_initialized;
@@ -73,6 +79,7 @@ typedef struct HedgehogInitState {
 
 static GMutex hedgehog_init_lock;
 static GMutex hedgehog_direct_run_lock;
+static GPrivate hedgehog_memory_lock_owner = G_PRIVATE_INIT(NULL);
 static HedgehogInitState hedgehog_init_state;
 
 /* QEMU's instruction counter and virtual timer lists are process global. */
@@ -110,6 +117,7 @@ typedef struct HedgehogRAMRegion {
     MemoryRegion mr;
     hwaddr base;
     uint64_t size;
+    MemoryRegion *alias_source;
 } HedgehogRAMRegion;
 
 /* Stable host-facing collection granularity, independent of target pages. */
@@ -217,6 +225,7 @@ struct HedgehogBackend {
     GPtrArray *group_cpus;
     HedgehogBackend *active_cpu;
     GThread *active_thread;
+    GThread *memory_thread;
     unsigned cpu_index;
     bool cpu_power_requested;
     bool cpu_power_on;
@@ -224,6 +233,12 @@ struct HedgehogBackend {
     uint64_t instruction_count;
     int64_t run_instruction_start;
     AddressSpace *active_as;
+    HedgehogBackend *memory_owner;
+    bool coherent_ram;
+    /* Derived cache, not architectural state. CPU work and RAM writes share
+     * group admission; only a complete native monitor scan may clear it. */
+    bool may_have_exclusive_ram;
+    GPtrArray *iommu_mappings;
     bool board_backed;
     bool owns_cpu;
     bool owns_address_space;
@@ -233,8 +248,12 @@ struct HedgehogBackend {
     GPtrArray *ram_regions;
     GPtrArray *mmio_mappings;
     GPtrArray *cpu_output_links;
+    /* Queues and readiness bits change together under BQL. Atomic reads let
+     * the direct runner skip empty queues without taking that lock. */
     GQueue cpu_output_events;
+    bool cpu_output_events_pending;
     GQueue system_call_events;
+    bool system_call_events_pending;
     GQueue system_call_pending;
     HedgehogSystemCallObserverFunc system_call_observer;
     void *system_call_observer_opaque;
@@ -242,6 +261,7 @@ struct HedgehogBackend {
     uint64_t system_call_observer_dropped_events;
     uint64_t system_call_observer_dropped_pending;
     GQueue cpu_wait_events;
+    bool cpu_wait_events_pending;
     HedgehogCPUWaitObserverFunc cpu_wait_observer;
     void *cpu_wait_observer_opaque;
     uint64_t cpu_wait_observer_dropped_events;
@@ -276,6 +296,11 @@ struct HedgehogBackend {
 static HedgehogBackend *hedgehog_backend_group_root(HedgehogBackend *uc)
 {
     return uc && uc->group_root ? uc->group_root : uc;
+}
+
+static HedgehogBackend *hedgehog_backend_memory_owner(HedgehogBackend *uc)
+{
+    return uc ? (uc->memory_owner ?: uc) : NULL;
 }
 
 unsigned hedgehog_backend_cpu_count(HedgehogBackend *uc)
@@ -650,6 +675,7 @@ static void hedgehog_backend_capture_virtual_timer(void *opaque)
     BQL_LOCK_GUARD();
 
     uc->host_timer_pending = true;
+    qatomic_set(&uc->cpu_output_events_pending, true);
     cpu_exit(uc->cpu);
     qemu_cond_broadcast(uc->cpu->halt_cond);
 }
@@ -712,6 +738,7 @@ static void hedgehog_backend_capture_cpu_output(void *opaque, int index, int lev
     event->link = link;
     event->level = !!level;
     g_queue_push_tail(&uc->cpu_output_events, event);
+    qatomic_set(&uc->cpu_output_events_pending, true);
     cpu_exit(uc->cpu);
     qemu_cond_broadcast(uc->cpu->halt_cond);
 }
@@ -768,6 +795,9 @@ static void hedgehog_backend_dispatch_cpu_outputs(HedgehogBackend *uc)
 
     /* Only the direct-run caller invokes host callbacks, outside BQL. Native
      * timer dispatch may hold BQL and must never acquire a Python GIL there. */
+    if (!qatomic_read(&uc->cpu_output_events_pending)) {
+        return;
+    }
     g_assert(!bql_locked());
     {
         BQL_LOCK_GUARD();
@@ -775,6 +805,7 @@ static void hedgehog_backend_dispatch_cpu_outputs(HedgehogBackend *uc)
         g_queue_init(&uc->cpu_output_events);
         timer_pending = uc->host_timer_pending;
         uc->host_timer_pending = false;
+        qatomic_set(&uc->cpu_output_events_pending, false);
     }
     if (timer_pending && uc->host_timer_callback) {
         uc->host_timer_callback(uc->host_timer_opaque);
@@ -791,6 +822,7 @@ static void hedgehog_backend_dispatch_cpu_outputs(HedgehogBackend *uc)
 static void hedgehog_backend_clear_system_call_events_locked(HedgehogBackend *uc)
 {
     g_queue_clear_full(&uc->system_call_events, g_free);
+    qatomic_set(&uc->system_call_events_pending, false);
     hedgehog_backend_clear_system_call_pending(&uc->system_call_pending);
 }
 
@@ -829,6 +861,7 @@ static void hedgehog_backend_queue_system_call_event_locked(
     }
     *copy = *event;
     g_queue_push_tail(&uc->system_call_events, copy);
+    qatomic_set(&uc->system_call_events_pending, true);
     /* Yield at an instruction boundary so an unbounded direct run can deliver
      * the observer event on its caller thread before resuming guest work. */
     cpu_exit(uc->cpu);
@@ -1336,11 +1369,15 @@ static void hedgehog_backend_dispatch_system_call_events(HedgehogBackend *uc)
     HedgehogSystemCallEvent *event;
 
     /* Python/ctypes callbacks must never run while QEMU owns BQL. */
+    if (!qatomic_read(&uc->system_call_events_pending)) {
+        return;
+    }
     g_assert(!bql_locked());
     {
         BQL_LOCK_GUARD();
         events = uc->system_call_events;
         g_queue_init(&uc->system_call_events);
+        qatomic_set(&uc->system_call_events_pending, false);
         callback = uc->system_call_observer;
         opaque = uc->system_call_observer_opaque;
     }
@@ -1355,6 +1392,7 @@ static void hedgehog_backend_dispatch_system_call_events(HedgehogBackend *uc)
 static void hedgehog_backend_clear_cpu_wait_events_locked(HedgehogBackend *uc)
 {
     g_queue_clear_full(&uc->cpu_wait_events, g_free);
+    qatomic_set(&uc->cpu_wait_events_pending, false);
 }
 
 bool hedgehog_backend_connect_cpu_wait_observer(
@@ -1399,6 +1437,7 @@ void hedgehog_backend_report_cpu_wait(
     node->event.current_el = current_el;
     node->event.kind = kind;
     g_queue_push_tail(&uc->cpu_wait_events, node);
+    qatomic_set(&uc->cpu_wait_events_pending, true);
     /* Deliver the observation before standalone idle wait blocks. */
     cpu_exit(uc->cpu);
     qemu_cond_broadcast(uc->cpu->halt_cond);
@@ -1412,11 +1451,15 @@ static void hedgehog_backend_dispatch_cpu_wait_events(HedgehogBackend *uc)
     HedgehogCPUWaitEventNode *node;
 
     /* Host callbacks execute only on the direct-run caller, outside BQL. */
+    if (!qatomic_read(&uc->cpu_wait_events_pending)) {
+        return;
+    }
     g_assert(!bql_locked());
     {
         BQL_LOCK_GUARD();
         events = uc->cpu_wait_events;
         g_queue_init(&uc->cpu_wait_events);
+        qatomic_set(&uc->cpu_wait_events_pending, false);
         callback = uc->cpu_wait_observer;
         opaque = uc->cpu_wait_observer_opaque;
     }
@@ -1465,6 +1508,11 @@ static void hedgehog_backend_dispatch_cpu_reset_observer(HedgehogBackend *uc)
 
 static void hedgehog_backend_process_queued_cpu_work(CPUState *cpu)
 {
+    /* A normal single-step exit has no queued work. The queue's atomic
+     * predicate and cpu_exit() preserve wakeups arriving after this check. */
+    if (!qatomic_read(&cpu->exit_request) && cpu_work_list_empty(cpu)) {
+        return;
+    }
     BQL_LOCK_GUARD();
 
     /*
@@ -1730,6 +1778,20 @@ static bool hedgehog_backend_set_property_string_locked(const char *object_path,
 
     if (!object_property_find_err(obj, property, errp)) {
         return false;
+    }
+
+    /* QAPI struct properties (such as machine memory) require a QObject,
+     * rather than string coercion. Scalars retain their existing behavior. */
+    if (value[0] == '{' || value[0] == '[') {
+        QObject *parsed = qobject_from_json(value, errp);
+        bool result;
+
+        if (!parsed) {
+            return false;
+        }
+        result = object_property_set_qobject(obj, property, parsed, errp);
+        qobject_unref(parsed);
+        return result;
     }
 
     /* Try string first; fall back to bool for boolean properties. */
@@ -2540,7 +2602,7 @@ HedgehogBackend *hedgehog_backend_new(const char *cpu_type, Error **errp)
 
 static HedgehogBackend *hedgehog_backend_new_cpu(
     const char *cpu_type, const char *machine_type, QDict *properties,
-    HedgehogBackend *group_root, Error **errp)
+    HedgehogBackend *group_root, bool private_space, Error **errp)
 {
     Error *local_err = NULL;
     g_autofree char *requested_machine =
@@ -2608,7 +2670,9 @@ static HedgehogBackend *hedgehog_backend_new_cpu(
     } else {
         uc->cpu_index = group_root->group_cpus->len;
     }
+    uc->memory_owner = !group_root || private_space ? uc : group_root;
     uc->board_backed = board_backed;
+    uc->iommu_mappings = g_ptr_array_new();
     uc->ram_regions = g_ptr_array_new();
     uc->mmio_mappings = g_ptr_array_new();
     uc->cpu_output_links = g_ptr_array_new_with_free_func(g_free);
@@ -2625,7 +2689,7 @@ static HedgehogBackend *hedgehog_backend_new_cpu(
         uc->cpu = cpu;
         uc->active_as = &address_space_memory;
     } else {
-        if (!group_root) {
+        if (!group_root || private_space) {
             memory_region_init(&uc->root, NULL, "hedgehog-memory", UINT64_MAX);
             uc->owns_memory_root = true;
             address_space_init(&uc->as, &uc->root, "hedgehog-memory");
@@ -2671,7 +2735,7 @@ static HedgehogBackend *hedgehog_backend_new_cpu(
             }
         }
         object_property_set_link(cpuobj, "memory",
-                                  OBJECT(&uc->group_root->root), &local_err);
+                                  OBJECT(&uc->memory_owner->root), &local_err);
         if (local_err) {
             error_propagate(errp, local_err);
             object_unref(cpuobj);
@@ -2725,7 +2789,7 @@ HedgehogBackend *hedgehog_backend_new_with_machine(const char *cpu_type,
                                                    const char *machine_type,
                                                    Error **errp)
 {
-    return hedgehog_backend_new_cpu(cpu_type, machine_type, NULL, NULL, errp);
+    return hedgehog_backend_new_cpu(cpu_type, machine_type, NULL, NULL, false, errp);
 }
 
 HedgehogBackend *hedgehog_backend_new_cpus(const char *configuration,
@@ -2759,8 +2823,14 @@ HedgehogBackend *hedgehog_backend_new_cpus(const char *configuration,
         const QDictEntry *property;
 
         if (!config || !qdict_get_try_str(config, "cpu_type") ||
-            !*qdict_get_str(config, "cpu_type") || qdict_size(config) != 2 ||
-            !properties) {
+            !*qdict_get_str(config, "cpu_type") ||
+            (qdict_size(config) != 2 &&
+             !(qdict_size(config) == 3 && qdict_haskey(config, "address_space"))) ||
+            !properties || qdict_size(config) > 3 ||
+            (qdict_haskey(config, "address_space") &&
+             (!qdict_get_try_str(config, "address_space") ||
+              (strcmp(qdict_get_str(config, "address_space"), "shared") &&
+               strcmp(qdict_get_str(config, "address_space"), "private"))))) {
             error_setg(errp,
                        "each CPU needs cpu_type and a property dictionary");
             goto out;
@@ -2804,7 +2874,9 @@ HedgehogBackend *hedgehog_backend_new_cpus(const char *configuration,
         QDict *config = qobject_to(QDict, qlist_entry_obj(entry));
         HedgehogBackend *cpu = hedgehog_backend_new_cpu(
             qdict_get_str(config, "cpu_type"), NULL,
-            qdict_get_qdict(config, "properties"), root, errp);
+            qdict_get_qdict(config, "properties"), root,
+            !g_strcmp0(qdict_get_try_str(config, "address_space"), "private"),
+            errp);
 
         if (!cpu) {
             hedgehog_backend_free(root);
@@ -2839,6 +2911,19 @@ void hedgehog_backend_free(HedgehogBackend *uc)
         return;
     }
     if (uc->group_cpus) {
+        for (unsigned c = 0; c < uc->group_cpus->len; c++) {
+            HedgehogBackend *view = g_ptr_array_index(uc->group_cpus, c);
+            for (unsigned r = view->ram_regions->len; r > 0; r--) {
+                HedgehogRAMRegion *region = g_ptr_array_index(view->ram_regions, r - 1);
+                if (region->alias_source) {
+                    memory_region_del_subregion(&view->root, &region->mr);
+                    drain_call_rcu();
+                    object_unparent(OBJECT(&region->mr));
+                    g_ptr_array_remove_index(view->ram_regions, r - 1);
+                    g_free(region);
+                }
+            }
+        }
         for (i = 1; i < uc->group_cpus->len; i++) {
             HedgehogBackend *child = g_ptr_array_index(uc->group_cpus, i);
 
@@ -2911,6 +2996,12 @@ void hedgehog_backend_free(HedgehogBackend *uc)
         }
     }
 
+    for (i = 0; i < uc->iommu_mappings->len; i++) {
+        HedgehogIOMMU *iommu = g_ptr_array_index(uc->iommu_mappings, i);
+        memory_region_del_subregion(&uc->root, MEMORY_REGION(iommu));
+        wait_for_rcu = true;
+    }
+
     if (uc->owns_address_space) {
         address_space_destroy(&uc->as);
         wait_for_rcu = true;
@@ -2942,6 +3033,13 @@ void hedgehog_backend_free(HedgehogBackend *uc)
         g_free(region);
     }
 
+    for (i = 0; i < uc->iommu_mappings->len; i++) {
+        HedgehogIOMMU *iommu = g_ptr_array_index(uc->iommu_mappings, i);
+        object_unparent(OBJECT(iommu));
+        g_free(iommu);
+    }
+    g_ptr_array_free(uc->iommu_mappings, true);
+
     if (uc->owns_memory_root) {
         object_unparent(OBJECT(&uc->root));
     }
@@ -2963,6 +3061,494 @@ void hedgehog_backend_free(HedgehogBackend *uc)
     g_free(uc);
 }
 
+/* All physical-view setup and host notifications use the group's existing
+ * serialized direct-run admission. A modeled I/O callback may maintain an
+ * idle peer view; foreign callers never enter an executing group. */
+/* Reuse the direct runner's existing admission lock for stopped memory work.
+ * Owner callbacks may nest host RAM writes without reacquiring that lock. */
+typedef GMutex HedgehogMemoryLock;
+static void hedgehog_memory_lock_free(HedgehogMemoryLock *lock)
+{
+    HedgehogBackend *root = g_private_get(&hedgehog_memory_lock_owner);
+    qatomic_set(&root->memory_thread, NULL);
+    g_private_set(&hedgehog_memory_lock_owner, NULL);
+    g_mutex_unlock(lock);
+}
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(HedgehogMemoryLock, hedgehog_memory_lock_free)
+
+static bool hedgehog_backend_memory_acquire(HedgehogBackend *uc,
+    BQLLockAuto **lock, HedgehogMemoryLock **run_guard, Error **errp)
+{
+    HedgehogBackend *root = hedgehog_backend_group_root(uc);
+    if (!root || (qatomic_read(&root->active_cpu) &&
+                  qatomic_read(&root->active_thread) != g_thread_self())) {
+        error_setg(errp, "memory view rejects a foreign direct-run thread");
+        return false;
+    }
+    if (!qatomic_read(&root->active_cpu) &&
+        g_private_get(&hedgehog_memory_lock_owner) != root) {
+        if (!g_mutex_trylock(&hedgehog_direct_run_lock)) {
+            error_setg(errp, "memory view has another admitted direct run");
+            return false;
+        }
+        *run_guard = &hedgehog_direct_run_lock;
+        g_private_set(&hedgehog_memory_lock_owner, root);
+    }
+    if (!bql_locked()) {
+        bql_lock();
+        *lock = (BQLLockAuto *)(uintptr_t)1;
+    }
+    if (*run_guard) {
+        qatomic_set(&root->memory_thread, g_thread_self());
+    }
+    return true;
+}
+
+static bool hedgehog_backend_memory_boundary(HedgehogBackend *uc, Error **errp)
+{
+    HedgehogBackend *root = hedgehog_backend_group_root(uc);
+    HedgehogBackend *active = root ? qatomic_read(&root->active_cpu) : NULL;
+
+    if (!uc || uc->board_backed || !uc->cpu) {
+        error_setg(errp, "memory view requires a standalone CPU");
+        return false;
+    }
+    if (active && (qatomic_read(&root->active_thread) != g_thread_self() ||
+                   (qatomic_read(&active->cpu->running) &&
+                    !active->cpu->neg.can_do_io))) {
+        error_setg(errp, "memory view requires a stopped or owner I/O boundary");
+        return false;
+    }
+    for (unsigned i = 0; i < hedgehog_backend_cpu_count(root); i++) {
+        CPUState *cpu = hedgehog_backend_cpu_view(root, i)->cpu;
+        if (hedgehog_exec_hook_cpu_work_active(cpu) ||
+            (cpu != (active ? active->cpu : NULL) &&
+             (qatomic_read(&cpu->running) ||
+              hedgehog_exec_hook_direct_run_active(cpu)))) {
+            error_setg(errp, "memory view has active CPU work");
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool hedgehog_backend_mapping_available(HedgehogBackend *uc,
+    hwaddr addr, uint64_t size, Error **errp)
+{
+    if (!size || addr + size < addr) {
+        error_setg(errp, "memory mapping has empty or overflowing range");
+        return false;
+    }
+    for (unsigned i = 0; i < uc->ram_regions->len; i++) {
+        HedgehogRAMRegion *r = g_ptr_array_index(uc->ram_regions, i);
+        if (hedgehog_ranges_overlap(addr, size, r->base, r->size)) {
+            error_setg(errp, "memory mapping overlaps RAM");
+            return false;
+        }
+    }
+    for (unsigned i = 0; i < uc->mmio_mappings->len; i++) {
+        HedgehogMMIOMapping *r = g_ptr_array_index(uc->mmio_mappings, i);
+        if (hedgehog_ranges_overlap(addr, size, r->base, r->size)) {
+            error_setg(errp, "memory mapping overlaps MMIO");
+            return false;
+        }
+    }
+    for (unsigned i = 0; i < uc->iommu_mappings->len; i++) {
+        HedgehogIOMMU *r = g_ptr_array_index(uc->iommu_mappings, i);
+        if (hedgehog_ranges_overlap(addr, size, r->base, r->size)) {
+            error_setg(errp, "memory mapping overlaps an IOMMU aperture");
+            return false;
+        }
+    }
+    return true;
+}
+
+bool hedgehog_backend_private_address_space(HedgehogBackend *uc)
+{
+    return uc && uc->memory_owner == uc;
+}
+
+bool hedgehog_backend_map_ram_alias(HedgehogBackend *uc, const char *name,
+    hwaddr addr, uint64_t size, HedgehogBackend *source, hwaddr source_addr,
+    Error **errp)
+{
+    HedgehogBackend *owner = hedgehog_backend_memory_owner(uc);
+    HedgehogRAMRegion *region;
+    MemoryRegion *mr;
+    hwaddr xlat, length = size;
+    g_autoptr(HedgehogMemoryLock) run_guard = NULL;
+    g_autoptr(BQLLockAuto) acquired_bql = NULL;
+    if (!hedgehog_backend_memory_acquire(uc, &acquired_bql, &run_guard, errp)) {
+        return false;
+    }
+
+    if (!hedgehog_backend_memory_boundary(uc, errp) || !source ||
+        hedgehog_backend_group_root(uc) != hedgehog_backend_group_root(source) ||
+        hedgehog_backend_group_execution_started(uc)) {
+        if (errp && !*errp) {
+            error_setg(errp, "RAM aliases require fresh CPUs in the same group");
+        }
+        return false;
+    }
+    if (!hedgehog_backend_mapping_available(owner, addr, size, errp) ||
+        source_addr + size < source_addr) {
+        return false;
+    }
+    mr = address_space_translate(source->active_as, source_addr, &xlat,
+                                &length, false, MEMTXATTRS_UNSPECIFIED);
+    if (!memory_region_is_ram(mr) || !length) {
+        error_setg(errp, "RAM alias source must be one complete native RAM span");
+        return false;
+    }
+    /* A subpage edge can split FlatView translations within one RAMBlock. */
+    for (uint64_t offset = length; offset < size;) {
+        hwaddr next_xlat, next_length = size - offset;
+        MemoryRegion *next = address_space_translate(source->active_as,
+            source_addr + offset, &next_xlat, &next_length, false,
+            MEMTXATTRS_UNSPECIFIED);
+        if (next != mr || !next_length || next_xlat != xlat + offset) {
+            error_setg(errp,
+                       "RAM alias source must be one complete native RAM span");
+            return false;
+        }
+        offset += next_length;
+    }
+    region = g_new0(HedgehogRAMRegion, 1);
+    region->base = addr;
+    region->size = size;
+    region->alias_source = mr;
+    memory_region_init_alias(&region->mr, NULL, name ?: "hedgehog-ram-alias",
+                             mr, xlat, size);
+    memory_region_add_subregion(&owner->root, addr, &region->mr);
+    g_ptr_array_add(owner->ram_regions, region);
+    return true;
+}
+
+static bool hedgehog_backend_iommu_reaches(HedgehogBackend *root,
+    HedgehogBackend *from, HedgehogBackend *goal, bool visited[256])
+{
+    from = hedgehog_backend_memory_owner(from);
+    if (from == goal) {
+        return true;
+    }
+    if (visited[from->cpu_index]) {
+        return false;
+    }
+    visited[from->cpu_index] = true;
+    for (unsigned i = 0; i < from->iommu_mappings->len; i++) {
+        HedgehogIOMMU *iommu = g_ptr_array_index(from->iommu_mappings, i);
+        for (unsigned c = 0; c < hedgehog_backend_cpu_count(root); c++) {
+            HedgehogBackend *target = hedgehog_backend_cpu_view(root, c);
+            if (target->active_as == iommu->target_as &&
+                hedgehog_backend_iommu_reaches(root, target, goal, visited)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool hedgehog_backend_map_iommu(HedgehogBackend *uc, const char *identity,
+    hwaddr addr, uint64_t size, HedgehogBackend *target,
+    HedgehogIOMMUTranslateFunc translate, void *opaque, Error **errp)
+{
+    HedgehogBackend *owner = hedgehog_backend_memory_owner(uc);
+    HedgehogIOMMU *iommu;
+    g_autoptr(HedgehogMemoryLock) run_guard = NULL;
+    g_autoptr(BQLLockAuto) acquired_bql = NULL;
+    if (!hedgehog_backend_memory_acquire(uc, &acquired_bql, &run_guard, errp)) {
+        return false;
+    }
+
+    if (!hedgehog_backend_memory_boundary(uc, errp) || !target || !translate ||
+        !identity || !*identity || ((addr | size) & 4095) ||
+        hedgehog_backend_group_root(uc) != hedgehog_backend_group_root(target) ||
+        owner == hedgehog_backend_memory_owner(target) ||
+        hedgehog_backend_group_execution_started(uc)) {
+        if (errp && !*errp) {
+            error_setg(errp, "IOMMU setup requires distinct fresh views, a callback and page-aligned aperture");
+        }
+        return false;
+    }
+    if (!hedgehog_backend_mapping_available(owner, addr, size, errp)) {
+        return false;
+    }
+    bool visited[256] = { false };
+    if (hedgehog_backend_iommu_reaches(hedgehog_backend_group_root(uc),
+                                      target, owner, visited)) {
+        error_setg(errp, "IOMMU view routing cannot contain a cycle");
+        return false;
+    }
+    iommu = g_new0(HedgehogIOMMU, 1);
+    memory_region_init_iommu(&iommu->parent_obj, sizeof(*iommu),
+                            TYPE_HEDGEHOG_IOMMU, NULL, identity, size);
+    iommu->target_as = target->active_as;
+    iommu->base = addr;
+    iommu->size = size;
+    iommu->translate = translate;
+    iommu->opaque = opaque;
+    memory_region_add_subregion(&owner->root, addr, MEMORY_REGION(iommu));
+    g_ptr_array_add(owner->iommu_mappings, iommu);
+    return true;
+}
+
+bool hedgehog_backend_invalidate_memory_view(HedgehogBackend *uc, Error **errp)
+{
+    HedgehogBackend *owner = hedgehog_backend_memory_owner(uc);
+    g_autoptr(HedgehogMemoryLock) run_guard = NULL;
+    g_autoptr(BQLLockAuto) acquired_bql = NULL;
+    if (!hedgehog_backend_memory_acquire(uc, &acquired_bql, &run_guard, errp)) {
+        return false;
+    }
+    if (!hedgehog_backend_memory_boundary(uc, errp)) {
+        return false;
+    }
+    for (unsigned i = 0; i < owner->iommu_mappings->len; i++) {
+        hedgehog_iommu_invalidate(g_ptr_array_index(owner->iommu_mappings, i));
+    }
+    for (unsigned i = 0; i < hedgehog_backend_cpu_count(uc); i++) {
+        HedgehogBackend *cpu = hedgehog_backend_cpu_view(uc, i);
+        if (cpu->memory_owner == owner) {
+            tlb_flush(cpu->cpu);
+        }
+    }
+    return true;
+}
+
+bool hedgehog_backend_set_ram_access_observer(HedgehogBackend *uc,
+    HedgehogRAMAccessFunc observer, void *opaque, Error **errp)
+{
+    g_autoptr(HedgehogMemoryLock) run_guard = NULL;
+    g_autoptr(BQLLockAuto) acquired_bql = NULL;
+    if (!hedgehog_backend_memory_acquire(uc, &acquired_bql, &run_guard, errp)) {
+        return false;
+    }
+    if (!hedgehog_backend_memory_boundary(uc, errp) ||
+        hedgehog_backend_group_execution_started(uc)) {
+        if (errp && !*errp) {
+            error_setg(errp, "RAM observers must be bound before execution");
+        }
+        return false;
+    }
+    const HedgehogArchOps *ops = hedgehog_arch_ops();
+    if (!ops || !ops->coherent_ram_supported ||
+        !ops->coherent_ram_supported(uc->cpu, errp)) {
+        return false;
+    }
+    hedgehog_exec_hook_set_ram_access_observer(uc->cpu, observer, opaque);
+    tlb_flush(uc->cpu);
+    return true;
+}
+
+bool hedgehog_backend_set_coherent_ram(HedgehogBackend *uc, bool enabled,
+    Error **errp)
+{
+    const HedgehogArchOps *ops = hedgehog_arch_ops();
+    HedgehogBackend *root = hedgehog_backend_group_root(uc);
+    g_autoptr(HedgehogMemoryLock) run_guard = NULL;
+    g_autoptr(BQLLockAuto) acquired_bql = NULL;
+    if (!hedgehog_backend_memory_acquire(uc, &acquired_bql, &run_guard, errp)) {
+        return false;
+    }
+    if (!hedgehog_backend_memory_boundary(uc, errp) ||
+        hedgehog_backend_group_execution_started(uc) ||
+        !ops || !ops->record_exclusive_ram || !ops->invalidate_exclusive_ram) {
+        if (errp && !*errp) {
+            error_setg(errp, "coherent RAM requires a supported fresh CPU group");
+        }
+        return false;
+    }
+    if (!ops->coherent_ram_supported) {
+        error_setg(errp, "native coherent RAM capability is unavailable");
+        return false;
+    }
+    for (unsigned i = 0; i < hedgehog_backend_cpu_count(root); i++) {
+        if (!ops->coherent_ram_supported(
+                hedgehog_backend_cpu_view(root, i)->cpu, errp)) {
+            return false;
+        }
+    }
+    root->coherent_ram = enabled;
+    for (unsigned i = 0; i < hedgehog_backend_cpu_count(root); i++) {
+        HedgehogBackend *cpu = hedgehog_backend_cpu_view(root, i);
+        hedgehog_exec_hook_set_coherent_ram(cpu->cpu, enabled);
+        tlb_flush(cpu->cpu);
+    }
+    return true;
+}
+
+void *hedgehog_backend_ram_pointer(HedgehogBackend *uc, uint64_t address,
+    uint64_t size, bool write)
+{
+    hwaddr xlat, length = size;
+    MemoryRegion *mr = address_space_translate(uc->active_as, address,
+        &xlat, &length, write, MEMTXATTRS_UNSPECIFIED);
+    if (!memory_region_is_ram(mr) || length < size) {
+        return NULL;
+    }
+    return (uint8_t *)memory_region_get_ram_ptr(mr) + xlat;
+}
+
+void hedgehog_backend_record_exclusive_ram(HedgehogBackend *uc,
+    void *host, uint32_t size)
+{
+    const HedgehogArchOps *ops = hedgehog_arch_ops();
+    HedgehogBackend *root = hedgehog_backend_group_root(uc);
+    if (root->coherent_ram) {
+        /* Even an unavailable canonical pointer cannot justify a false cache. */
+        qatomic_set(&root->may_have_exclusive_ram, true);
+    }
+    if (root->coherent_ram && host &&
+        ops && ops->record_exclusive_ram) {
+        ops->record_exclusive_ram(uc->cpu,
+                                 qemu_ram_addr_from_host_nofail(host), size);
+    }
+}
+
+void hedgehog_backend_native_ram_write(HedgehogBackend *uc,
+    void *host, uint64_t size)
+{
+    HedgehogBackend *root = hedgehog_backend_group_root(uc);
+    const HedgehogArchOps *ops = hedgehog_arch_ops();
+    uint64_t ram_addr;
+    bool active = false;
+    if (!root->coherent_ram || !qatomic_read(&root->may_have_exclusive_ram) ||
+        !host || !size) {
+        return;
+    }
+    ram_addr = qemu_ram_addr_from_host_nofail(host);
+    for (unsigned i = 0; i < hedgehog_backend_cpu_count(root); i++) {
+        active |= ops->invalidate_exclusive_ram(
+            hedgehog_backend_cpu_view(root, i)->cpu, ram_addr, size);
+    }
+    qatomic_set(&root->may_have_exclusive_ram, active);
+}
+
+bool hedgehog_backend_validate_exclusive_ram(HedgehogBackend *uc,
+    uint64_t ram_addr, uint32_t size, Error **errp)
+{
+    for (unsigned i = 0; i < hedgehog_backend_cpu_count(uc); i++) {
+        HedgehogBackend *view = hedgehog_backend_cpu_view(uc, i);
+        for (unsigned j = 0; j < view->ram_regions->len; j++) {
+            HedgehogRAMRegion *r = g_ptr_array_index(view->ram_regions, j);
+            uint64_t base;
+            if (r->alias_source) {
+                continue;
+            }
+            base = memory_region_get_ram_addr(&r->mr);
+            if (size && size <= 16 && is_power_of_2(size) && ram_addr >= base &&
+                ram_addr - base <= r->size && size <= r->size - (ram_addr - base)) {
+                return true;
+            }
+        }
+    }
+    error_setg(errp, "exclusive reservation does not match canonical native RAM");
+    return false;
+}
+
+bool hedgehog_backend_notify_ram_write(HedgehogBackend *uc, hwaddr addr,
+    uint64_t size, Error **errp)
+{
+    hwaddr cursor = addr, remaining = size;
+    g_autoptr(HedgehogMemoryLock) run_guard = NULL;
+    g_autoptr(BQLLockAuto) acquired_bql = NULL;
+    if (!hedgehog_backend_memory_acquire(uc, &acquired_bql, &run_guard, errp)) {
+        return false;
+    }
+    if (!hedgehog_backend_memory_boundary(uc, errp) || !size || addr + size < addr) {
+        return false;
+    }
+    /* Preflight the entire span before changing any reservation or dirty bit. */
+    while (remaining) {
+        hwaddr xlat, length = remaining;
+        MemoryRegion *mr = address_space_translate(uc->active_as, cursor,
+            &xlat, &length, true, MEMTXATTRS_UNSPECIFIED);
+        if (!memory_region_is_ram(mr) || !length) {
+            error_setg(errp, "RAM write notification requires mapped native RAM");
+            return false;
+        }
+        cursor += length;
+        remaining -= length;
+    }
+    cursor = addr;
+    remaining = size;
+    while (remaining) {
+        hwaddr xlat, length = remaining;
+        MemoryRegion *mr = address_space_translate(uc->active_as, cursor,
+            &xlat, &length, true, MEMTXATTRS_UNSPECIFIED);
+        void *host = (uint8_t *)memory_region_get_ram_ptr(mr) + xlat;
+        hedgehog_backend_native_ram_write(uc, host, length);
+        memory_region_set_dirty(mr, xlat, length);
+        tb_invalidate_phys_range(uc->cpu, memory_region_get_ram_addr(mr) + xlat,
+                                 memory_region_get_ram_addr(mr) + xlat + length - 1);
+        cursor += length;
+        remaining -= length;
+    }
+    return true;
+}
+
+static void hedgehog_memory_hash_u64(GChecksum *hash, uint64_t value)
+{
+    uint64_t encoded = cpu_to_le64(value);
+    g_checksum_update(hash, (const guchar *)&encoded, sizeof(encoded));
+}
+
+bool hedgehog_backend_memory_topology(HedgehogBackend *uc,
+    uint8_t digest[32], Error **errp)
+{
+    g_autoptr(GChecksum) hash = g_checksum_new(G_CHECKSUM_SHA256);
+    HedgehogBackend *root = hedgehog_backend_group_root(uc);
+    size_t length = 32;
+    g_autoptr(HedgehogMemoryLock) run_guard = NULL;
+    g_autoptr(BQLLockAuto) acquired_bql = NULL;
+    if (!hedgehog_backend_memory_acquire(uc, &acquired_bql, &run_guard, errp)) {
+        return false;
+    }
+    if (!digest || !hedgehog_backend_memory_boundary(uc, errp)) {
+        return false;
+    }
+    hedgehog_memory_hash_u64(hash, 1);
+    hedgehog_memory_hash_u64(hash, hedgehog_backend_cpu_count(root));
+    hedgehog_memory_hash_u64(hash, root->coherent_ram);
+    for (unsigned i = 0; i < hedgehog_backend_cpu_count(root); i++) {
+        HedgehogBackend *view = hedgehog_backend_cpu_view(root, i);
+        hedgehog_memory_hash_u64(hash, view->memory_owner->cpu_index);
+        hedgehog_memory_hash_u64(hash, view->ram_regions->len);
+        for (unsigned j = 0; j < view->ram_regions->len; j++) {
+            HedgehogRAMRegion *r = g_ptr_array_index(view->ram_regions, j);
+            hedgehog_memory_hash_u64(hash, r->base);
+            hedgehog_memory_hash_u64(hash, r->size);
+            hedgehog_memory_hash_u64(hash, !!r->alias_source);
+            hedgehog_memory_hash_u64(hash, memory_region_get_ram_addr(
+                r->alias_source ?: &r->mr));
+            hedgehog_memory_hash_u64(hash, r->alias_source ? r->mr.alias_offset : 0);
+        }
+        hedgehog_memory_hash_u64(hash, view->mmio_mappings->len);
+        for (unsigned j = 0; j < view->mmio_mappings->len; j++) {
+            HedgehogMMIOMapping *r = g_ptr_array_index(view->mmio_mappings, j);
+            hedgehog_memory_hash_u64(hash, r->base);
+            hedgehog_memory_hash_u64(hash, r->size);
+        }
+        hedgehog_memory_hash_u64(hash, view->iommu_mappings->len);
+        for (unsigned j = 0; j < view->iommu_mappings->len; j++) {
+            HedgehogIOMMU *r = g_ptr_array_index(view->iommu_mappings, j);
+            const char *name = memory_region_name(MEMORY_REGION(r));
+            hedgehog_memory_hash_u64(hash, r->base);
+            hedgehog_memory_hash_u64(hash, r->size);
+            for (unsigned k = 0; k < hedgehog_backend_cpu_count(root); k++) {
+                HedgehogBackend *target = hedgehog_backend_cpu_view(root, k);
+                if (target->active_as == r->target_as) {
+                    hedgehog_memory_hash_u64(hash, target->memory_owner->cpu_index);
+                    break;
+                }
+            }
+            g_checksum_update(hash, (const guchar *)name, strlen(name) + 1);
+        }
+    }
+    g_checksum_get_digest(hash, digest, &length);
+    return true;
+}
+
 static bool hedgehog_backend_map_ram_common(HedgehogBackend *uc,
                                             const char *name,
                                             hwaddr addr, uint64_t size,
@@ -2971,7 +3557,7 @@ static bool hedgehog_backend_map_ram_common(HedgehogBackend *uc,
     HedgehogRAMRegion *region;
     guint i;
 
-    uc = hedgehog_backend_group_root(uc);
+    uc = hedgehog_backend_memory_owner(uc);
     BQL_LOCK_GUARD();
 
     if (!uc || !size) {
@@ -3009,6 +3595,9 @@ static bool hedgehog_backend_map_ram_common(HedgehogBackend *uc,
         }
     }
 
+    if (!hedgehog_backend_mapping_available(uc, addr, size, errp)) {
+        return false;
+    }
     region = g_new0(HedgehogRAMRegion, 1);
     if (ptr) {
         memory_region_init_ram_ptr(&region->mr, NULL,
@@ -3061,6 +3650,9 @@ bool hedgehog_backend_set_dirty_ram_tracking(
         for (i = 0; i < uc->ram_regions->len; i++) {
             HedgehogRAMRegion *region = g_ptr_array_index(uc->ram_regions, i);
 
+            if (region->alias_source) {
+                continue;
+            }
             if ((region->base | region->size) &
                 (HEDGEHOG_SNAPSHOT_PAGE_SIZE - 1)) {
                 error_setg(errp, "dirty-RAM tracking requires 4 KiB-aligned RAM mappings");
@@ -3071,6 +3663,9 @@ bool hedgehog_backend_set_dirty_ram_tracking(
     for (i = 0; i < uc->ram_regions->len; i++) {
         HedgehogRAMRegion *region = g_ptr_array_index(uc->ram_regions, i);
 
+        if (region->alias_source) {
+            continue;
+        }
         /* VGA logging is QEMU's independent per-region RAM dirty client. */
         memory_region_set_log(&region->mr, enabled, DIRTY_MEMORY_VGA);
     }
@@ -3099,6 +3694,9 @@ bool hedgehog_backend_collect_dirty_ram_pages(
     }
     for (i = 0; i < uc->ram_regions->len; i++) {
         HedgehogRAMRegion *region = g_ptr_array_index(uc->ram_regions, i);
+        if (region->alias_source) {
+            continue;
+        }
         ram_addr_t ram_base = memory_region_get_ram_addr(&region->mr);
         const uint8_t *ram = memory_region_get_ram_ptr(&region->mr);
         hwaddr offset;
@@ -3146,6 +3744,9 @@ bool hedgehog_backend_collect_dirty_ram_pages(
     if (clear) {
         for (i = 0; i < uc->ram_regions->len; i++) {
             HedgehogRAMRegion *region = g_ptr_array_index(uc->ram_regions, i);
+            if (region->alias_source) {
+                continue;
+            }
             memory_region_reset_dirty(&region->mr, 0, region->size,
                                       DIRTY_MEMORY_VGA);
         }
@@ -3171,17 +3772,20 @@ bool hedgehog_backend_map_ram_ptr(HedgehogBackend *uc, const char *name,
     return hedgehog_backend_map_ram_common(uc, name, addr, size, ptr, errp);
 }
 
-bool hedgehog_backend_map_mmio(HedgehogBackend *uc, const char *name,
+static bool hedgehog_backend_map_mmio_common(HedgehogBackend *uc, const char *name,
                               hwaddr addr, uint64_t size,
                               HedgehogMMIOReadFunc read_fn,
                               HedgehogMMIOWriteFunc write_fn,
-                              void *opaque, Error **errp)
+                              void *opaque,
+                              HedgehogMMIOCheckedReadFunc checked_read,
+                              HedgehogMMIOCheckedWriteFunc checked_write,
+                              Error **errp)
 {
     HedgehogMMIOMapping *mapping;
     Object *obj;
     guint i;
 
-    uc = hedgehog_backend_group_root(uc);
+    uc = hedgehog_backend_memory_owner(uc);
     BQL_LOCK_GUARD();
 
     if (!uc || !size) {
@@ -3211,10 +3815,16 @@ bool hedgehog_backend_map_mmio(HedgehogBackend *uc, const char *name,
         }
     }
 
+    if (!uc->board_backed &&
+        !hedgehog_backend_mapping_available(uc, addr, size, errp)) {
+        return false;
+    }
     obj = object_new(TYPE_HEDGEHOG_MMIO_DEVICE);
     hedgehog_mmio_device_configure(HEDGEHOG_MMIO_DEVICE(obj),
                                   name ?: "hedgehog-mmio",
                                   size, read_fn, write_fn, opaque);
+    hedgehog_mmio_device_configure_checked(HEDGEHOG_MMIO_DEVICE(obj),
+                                           checked_read, checked_write);
 
     if (!sysbus_realize(SYS_BUS_DEVICE(obj), errp)) {
         object_unref(obj);
@@ -3243,15 +3853,36 @@ bool hedgehog_backend_map_mmio(HedgehogBackend *uc, const char *name,
     return true;
 }
 
+bool hedgehog_backend_map_mmio(HedgehogBackend *uc, const char *name,
+    hwaddr addr, uint64_t size, HedgehogMMIOReadFunc read_fn,
+    HedgehogMMIOWriteFunc write_fn, void *opaque, Error **errp)
+{
+    return hedgehog_backend_map_mmio_common(uc, name, addr, size,
+        read_fn, write_fn, opaque, NULL, NULL, errp);
+}
+
+bool hedgehog_backend_map_mmio_checked(HedgehogBackend *uc, const char *name,
+    hwaddr addr, uint64_t size, HedgehogMMIOCheckedReadFunc read_fn,
+    HedgehogMMIOCheckedWriteFunc write_fn, void *opaque, Error **errp)
+{
+    if (!read_fn || !write_fn) {
+        error_setg(errp, "checked MMIO requires read and write callbacks");
+        return false;
+    }
+    return hedgehog_backend_map_mmio_common(uc, name, addr, size,
+        NULL, NULL, opaque, read_fn, write_fn, errp);
+}
+
 bool hedgehog_backend_mem_unmap(HedgehogBackend *uc, hwaddr addr,
                                uint64_t size, Error **errp)
 {
     g_autoptr(GPtrArray) removed_ram = g_ptr_array_new();
     g_autoptr(GPtrArray) removed_mmio = g_ptr_array_new();
+    g_autoptr(GPtrArray) removed_iommu = g_ptr_array_new();
     guint i;
     uint64_t end;
 
-    uc = hedgehog_backend_group_root(uc);
+    uc = hedgehog_backend_memory_owner(uc);
     BQL_LOCK_GUARD();
 
     if (!uc || !size) {
@@ -3300,6 +3931,63 @@ bool hedgehog_backend_mem_unmap(HedgehogBackend *uc, hwaddr addr,
         }
     }
 
+    for (i = 0; i < uc->iommu_mappings->len; i++) {
+        HedgehogIOMMU *r = g_ptr_array_index(uc->iommu_mappings, i);
+        if (hedgehog_ranges_overlap(addr, size, r->base, r->size) &&
+            !(r->base >= addr && r->base + r->size <= end)) {
+            error_setg(errp, "partial IOMMU unmap is unsupported");
+            return false;
+        }
+    }
+    for (unsigned c = 0; c < hedgehog_backend_cpu_count(uc); c++) {
+        HedgehogBackend *view = hedgehog_backend_cpu_view(uc, c);
+        for (unsigned a = 0; a < view->ram_regions->len; a++) {
+            HedgehogRAMRegion *alias = g_ptr_array_index(view->ram_regions, a);
+            if (!alias->alias_source) {
+                continue;
+            }
+            for (i = 0; i < uc->ram_regions->len; i++) {
+                HedgehogRAMRegion *source = g_ptr_array_index(uc->ram_regions, i);
+                if (alias->alias_source == &source->mr && source->base >= addr &&
+                    source->base + source->size <= end &&
+                    !(view == uc && alias->base >= addr &&
+                      alias->base + alias->size <= end)) {
+                    error_setg(errp, "unmap RAM aliases before their canonical backing");
+                    return false;
+                }
+            }
+        }
+    }
+    for (i = 0; i < uc->iommu_mappings->len; i++) {
+        HedgehogIOMMU *r = g_ptr_array_index(uc->iommu_mappings, i);
+        if (r->base >= addr && r->base + r->size <= end) {
+            if (!hedgehog_backend_memory_boundary(uc, errp)) {
+                return false;
+            }
+            /* CPU notifier records hold a pointer to their IOMMU region.
+             * Unregister before destroying any such region. Native CPU
+             * teardown will subsequently see the new empty list. */
+            for (unsigned c = 0; c < hedgehog_backend_cpu_count(uc); c++) {
+                CPUState *cpu = hedgehog_backend_cpu_view(uc, c)->cpu;
+                if (cpu->iommu_notifiers) {
+                    tcg_iommu_free_notifier_list(cpu);
+                    tcg_iommu_init_notifier_list(cpu);
+                    tlb_flush(cpu);
+                }
+            }
+            break;
+        }
+    }
+
+    for (i = uc->iommu_mappings->len; i > 0; i--) {
+        HedgehogIOMMU *r = g_ptr_array_index(uc->iommu_mappings, i - 1);
+        if (r->base >= addr && r->base + r->size <= end) {
+            memory_region_del_subregion(&uc->root, MEMORY_REGION(r));
+            g_ptr_array_add(removed_iommu, r);
+            g_ptr_array_remove_index(uc->iommu_mappings, i - 1);
+        }
+    }
+
     for (i = uc->ram_regions->len; i > 0; i--) {
         HedgehogRAMRegion *region = g_ptr_array_index(uc->ram_regions, i - 1);
 
@@ -3323,7 +4011,7 @@ bool hedgehog_backend_mem_unmap(HedgehogBackend *uc, hwaddr addr,
         }
     }
 
-    if (removed_ram->len == 0 && removed_mmio->len == 0) {
+    if (removed_ram->len == 0 && removed_mmio->len == 0 && removed_iommu->len == 0) {
         error_setg(errp, "unmap range does not match any mapping");
         return false;
     }
@@ -3336,6 +4024,11 @@ bool hedgehog_backend_mem_unmap(HedgehogBackend *uc, hwaddr addr,
      */
     drain_call_rcu();
 
+    for (i = 0; i < removed_iommu->len; i++) {
+        HedgehogIOMMU *r = g_ptr_array_index(removed_iommu, i);
+        object_unparent(OBJECT(r));
+        g_free(r);
+    }
     for (i = 0; i < removed_ram->len; i++) {
         HedgehogRAMRegion *region = g_ptr_array_index(removed_ram, i);
 
@@ -3369,8 +4062,19 @@ MemTxResult hedgehog_backend_mem_write(HedgehogBackend *uc, hwaddr addr,
 {
     g_assert(uc);
     g_assert(uc->active_as);
-    return address_space_write(uc->active_as, addr, MEMTXATTRS_UNSPECIFIED,
-                               buf, len);
+    g_autoptr(HedgehogMemoryLock) run_guard = NULL;
+    g_autoptr(BQLLockAuto) acquired_bql = NULL;
+    if (hedgehog_backend_group_root(uc)->coherent_ram &&
+        (!hedgehog_backend_memory_acquire(uc, &acquired_bql, &run_guard, NULL) ||
+         !hedgehog_backend_memory_boundary(uc, NULL))) {
+        return MEMTX_ERROR;
+    }
+    MemTxResult result = address_space_write(uc->active_as, addr,
+                                              MEMTXATTRS_UNSPECIFIED, buf, len);
+    if (result == MEMTX_OK && hedgehog_backend_group_root(uc)->coherent_ram) {
+        hedgehog_backend_notify_ram_write(uc, addr, len, NULL);
+    }
+    return result;
 }
 
 int hedgehog_backend_reg_size(HedgehogBackend *uc, int regno, Error **errp)
@@ -3488,6 +4192,25 @@ void hedgehog_backend_set_tb_hook(HedgehogBackend *uc,
     }
 
     hedgehog_exec_hook_set_tb(uc, hook_fn, opaque);
+}
+
+bool hedgehog_backend_set_exec_hook_ranges(
+    HedgehogBackend *uc, bool instruction,
+    const HedgehogExecHookRange *ranges, size_t count, Error **errp)
+{
+    HedgehogBackend *root;
+    BQL_LOCK_GUARD();
+    if (!uc || !uc->cpu) {
+        error_setg(errp, "execution-hook backend is not initialized");
+        return false;
+    }
+    root = hedgehog_backend_group_root(uc);
+    if (qatomic_read(&root->active_cpu) &&
+        qatomic_read(&root->active_thread) != g_thread_self()) {
+        error_setg(errp, "execution-hook filters require a stopped or owner boundary");
+        return false;
+    }
+    return hedgehog_exec_hook_set_ranges(uc, instruction, ranges, count, errp);
 }
 
 void hedgehog_backend_set_insn_hook(HedgehogBackend *uc,
@@ -3842,7 +4565,7 @@ bool hedgehog_backend_request_cpu_reset(HedgehogBackend *uc, Error **errp)
      * Apply the reset only at the direct-run event boundary.  Callers may use
      * this from an observer, but cannot mutate guest architectural state.
      */
-    uc->cpu_reset_requested = true;
+    qatomic_set(&uc->cpu_reset_requested, true);
     cpu_exit(uc->cpu);
     qemu_cond_broadcast(uc->cpu->halt_cond);
     return true;
@@ -4045,8 +4768,9 @@ bool hedgehog_backend_restore_cpu_control_state(
     uc->cpu_power_requested = state->power_pending;
     uc->cpu_power_on = state->pending_powered_on;
     uc->cpu_power_reset = state->pending_reset;
-    uc->cpu_reset_requested = state->reset_pending;
+    qatomic_set(&uc->cpu_reset_requested, state->reset_pending);
     uc->instruction_count = state->instruction_count;
+    qatomic_set(&hedgehog_backend_group_root(uc)->may_have_exclusive_ram, true);
     return true;
 }
 
@@ -4070,7 +4794,7 @@ static bool hedgehog_backend_apply_pending_cpu_power(HedgehogBackend *uc)
     }
     if (reset) {
         /* The observer is delivered outside BQL by the direct runner. */
-        uc->cpu_reset_requested = false;
+        qatomic_set(&uc->cpu_reset_requested, false);
     }
     return reset;
 }
@@ -4078,17 +4802,21 @@ static bool hedgehog_backend_apply_pending_cpu_power(HedgehogBackend *uc)
 static bool hedgehog_backend_apply_pending_cpu_reset(HedgehogBackend *uc)
 {
     bool requested;
-    const HedgehogArchOps *ops = hedgehog_arch_ops();
+    const HedgehogArchOps *ops;
     bool powered_on;
 
+    if (!qatomic_read(&uc->cpu_reset_requested)) {
+        return false;
+    }
     {
         BQL_LOCK_GUARD();
         requested = uc->cpu_reset_requested;
-        uc->cpu_reset_requested = false;
+        qatomic_set(&uc->cpu_reset_requested, false);
     }
     if (!requested) {
         return false;
     }
+    ops = hedgehog_arch_ops();
     powered_on = ops && ops->cpu_powered_on && ops->cpu_powered_on(uc->cpu);
     hedgehog_backend_reset(uc);
     if (ops && ops->set_cpu_power) {
@@ -4339,9 +5067,10 @@ static int hedgehog_backend_exec(HedgehogBackend *uc)
     return ret;
 }
 
-HedgehogRunResult hedgehog_backend_run(HedgehogBackend *uc,
-                                     uint64_t max_instructions,
-                                     int *cpu_exit)
+static HedgehogRunResult hedgehog_backend_run_mode(HedgehogBackend *uc,
+                                                    uint64_t max_instructions,
+                                                    int *cpu_exit,
+                                                    bool interruptible)
 {
     g_auto(HedgehogGroupRunLease) lease = { 0 };
     int ret = EXCP_DEBUG;
@@ -4370,7 +5099,9 @@ HedgehogRunResult hedgehog_backend_run(HedgehogBackend *uc,
             BQL_LOCK_GUARD();
             unsigned index;
 
-            if (qatomic_read(&root->active_cpu)) {
+            if (qatomic_read(&root->active_cpu) ||
+                qatomic_read(&root->memory_thread) ||
+                g_private_get(&hedgehog_memory_lock_owner)) {
                 if (cpu_exit) {
                     *cpu_exit = EXCP_INTERRUPT;
                 }
@@ -4514,12 +5245,15 @@ HedgehogRunResult hedgehog_backend_run(HedgehogBackend *uc,
     }
 
     /*
-     * Finite Hedgehog runs use single-step mode to make the instruction budget
-     * exact. Keep QEMU's virtual clock enabled while stepping so architectural
-     * timer reads such as CNT{P,V}CT_EL0 progress during firmware delay loops.
+     * Bound finite runs with single-step mode. Counted-clock runs retry debug
+     * exits that retired no instruction (for example, interrupt entry).
+     * Keep QEMU's virtual clock enabled for architectural timer reads.
      */
-    cpu_single_step(uc->cpu, SSTEP_ENABLE | SSTEP_NOIRQ);
+    cpu_single_step(uc->cpu, SSTEP_ENABLE | (interruptible ? 0 : SSTEP_NOIRQ));
     for (i = 0; i < max_instructions;) {
+        int64_t instruction_before = hedgehog_clock.configured ?
+            icount_get_raw() : 0;
+
         if (hedgehog_backend_dispatch_instruction_marker(uc, false) &&
             qatomic_read(&uc->stop_requested)) {
             ret = EXCP_INTERRUPT;
@@ -4561,6 +5295,10 @@ HedgehogRunResult hedgehog_backend_run(HedgehogBackend *uc,
         if (qatomic_read(&uc->stop_requested) || ret != EXCP_DEBUG) {
             break;
         }
+        if (hedgehog_clock.configured &&
+            icount_get_raw() == instruction_before) {
+            continue;
+        }
         i++;
     }
     cpu_single_step(uc->cpu, 0);
@@ -4588,6 +5326,19 @@ HedgehogRunResult hedgehog_backend_run(HedgehogBackend *uc,
         return HEDGEHOG_RUN_BUDGET_EXHAUSTED;
     }
     return hedgehog_backend_translate_run_result(ret);
+}
+
+HedgehogRunResult hedgehog_backend_run(HedgehogBackend *uc,
+                                      uint64_t max_instructions, int *cpu_exit)
+{
+    return hedgehog_backend_run_mode(uc, max_instructions, cpu_exit, false);
+}
+
+HedgehogRunResult hedgehog_backend_run_interruptible(HedgehogBackend *uc,
+                                                    uint64_t max_instructions,
+                                                    int *cpu_exit)
+{
+    return hedgehog_backend_run_mode(uc, max_instructions, cpu_exit, true);
 }
 
 void hedgehog_backend_stop(HedgehogBackend *uc)
@@ -4631,6 +5382,160 @@ bool hedgehog_backend_set_hard_interrupt(HedgehogBackend *uc,
         cpu_reset_interrupt(uc->cpu, CPU_INTERRUPT_HARD);
     }
     return true;
+}
+
+bool hedgehog_backend_set_cpu_gpio(HedgehogBackend *uc, unsigned index,
+                                   bool asserted, Error **errp)
+{
+    g_autofree char *property = g_strdup_printf("unnamed-gpio-in[%u]", index);
+
+    BQL_LOCK_GUARD();
+    if (!uc || !uc->cpu || !object_property_find(OBJECT(uc->cpu), property)) {
+        error_setg(errp, "CPU does not expose requested GPIO input");
+        return false;
+    }
+    qemu_set_irq(qdev_get_gpio_in(DEVICE(uc->cpu), index), asserted);
+    return true;
+}
+
+static SysBusDevice *hedgehog_backend_board_gicv3(HedgehogBackend *uc,
+                                                  Error **errp)
+{
+    bool ambiguous = false;
+    Object *gic;
+
+    if (!uc || !uc->cpu || !uc->board_backed) {
+        error_setg(errp, "GICv3 control requires a board-backed CPU");
+        return NULL;
+    }
+    gic = object_resolve_path_type("", "arm-gicv3", &ambiguous);
+    if (!gic || ambiguous) {
+        error_setg(errp, "board does not expose one unambiguous GICv3");
+        return NULL;
+    }
+    return SYS_BUS_DEVICE(gic);
+}
+
+bool hedgehog_backend_write_gicv3_mmio(HedgehogBackend *uc, unsigned region,
+                                      uint64_t offset, uint64_t value,
+                                      unsigned size, Error **errp)
+{
+    SysBusDevice *gic;
+    MemoryRegion *mr;
+    MemTxResult result;
+
+    BQL_LOCK_GUARD();
+    if (region > 1 || (size != 1 && size != 2 && size != 4 && size != 8)) {
+        error_setg(errp, "invalid GICv3 MMIO region or access width");
+        return false;
+    }
+    gic = hedgehog_backend_board_gicv3(uc, errp);
+    if (!gic) {
+        return false;
+    }
+    mr = sysbus_mmio_get_region(gic, region);
+    if (offset > memory_region_size(mr) ||
+        size > memory_region_size(mr) - offset) {
+        error_setg(errp, "GICv3 MMIO access is outside the region");
+        return false;
+    }
+    result = memory_region_dispatch_write(mr, offset, value, size_memop(size),
+                                           MEMTXATTRS_UNSPECIFIED);
+    if (result != MEMTX_OK) {
+        error_setg(errp, "native GICv3 rejected MMIO write");
+        return false;
+    }
+    return true;
+}
+
+bool hedgehog_backend_set_gicv3_irq(HedgehogBackend *uc, unsigned intid,
+                                   bool asserted, Error **errp)
+{
+    SysBusDevice *gic;
+    uint64_t count;
+    unsigned input;
+
+    BQL_LOCK_GUARD();
+    gic = hedgehog_backend_board_gicv3(uc, errp);
+    if (!gic) {
+        return false;
+    }
+    count = object_property_get_uint(OBJECT(gic), "num-irq", errp);
+    if (!count) {
+        return false;
+    }
+    if (intid < 16 || intid >= count) {
+        error_setg(errp, "invalid external GICv3 interrupt ID");
+        return false;
+    }
+    /* The SDK CPU is CPU 0: PPIs follow the SPI GPIO bank. */
+    input = intid < 32 ? count - 32 + intid : intid - 32;
+    qemu_set_irq(qdev_get_gpio_in(DEVICE(gic), input), asserted);
+    return true;
+}
+
+bool hedgehog_backend_set_aarch32_nsacr(HedgehogBackend *uc, uint32_t value,
+                                       Error **errp)
+{
+    const HedgehogArchOps *ops = hedgehog_arch_ops();
+
+    BQL_LOCK_GUARD();
+    if (!uc || !uc->cpu || !ops || !ops->set_aarch32_nsacr) {
+        error_setg(errp, "backend does not support AArch32 NSACR setup");
+        return false;
+    }
+    if (hedgehog_backend_group_execution_started(uc)) {
+        error_setg(errp, "NSACR setup must complete before guest execution");
+        return false;
+    }
+    return ops->set_aarch32_nsacr(uc->cpu, value, errp);
+}
+
+bool hedgehog_backend_aarch32_fp_access_state(HedgehogBackend *uc,
+                                             uint32_t values[3], Error **errp)
+{
+    const HedgehogArchOps *ops = hedgehog_arch_ops();
+
+    BQL_LOCK_GUARD();
+    if (!uc || !uc->cpu || !values || !ops || !ops->aarch32_fp_access_state) {
+        error_setg(errp, "backend does not expose AArch32 FP access state");
+        return false;
+    }
+    return ops->aarch32_fp_access_state(uc->cpu, values, errp);
+}
+
+bool hedgehog_backend_set_arm_security(HedgehogBackend *uc, bool secure,
+                                       Error **errp)
+{
+    const HedgehogArchOps *ops = hedgehog_arch_ops();
+
+    BQL_LOCK_GUARD();
+    if (!uc || !uc->cpu || !ops || !ops->set_arm_security) {
+        error_setg(errp, "backend does not support AArch32 security configuration");
+        return false;
+    }
+    if (hedgehog_backend_group_execution_started(uc)) {
+        error_setg(errp, "AArch32 security state must be configured before execution");
+        return false;
+    }
+    return ops->set_arm_security(uc->cpu, secure, errp);
+}
+
+bool hedgehog_backend_set_arm_vector(HedgehogBackend *uc, bool monitor,
+                                     uint32_t address, Error **errp)
+{
+    const HedgehogArchOps *ops = hedgehog_arch_ops();
+
+    if (!uc || !uc->cpu || !ops || !ops->set_arm_vector) {
+        error_setg(errp, "backend does not support AArch32 vector configuration");
+        return false;
+    }
+    BQL_LOCK_GUARD();
+    if (hedgehog_backend_group_execution_started(uc)) {
+        error_setg(errp, "AArch32 reset vectors must be configured before execution");
+        return false;
+    }
+    return ops->set_arm_vector(uc->cpu, monitor, address, errp);
 }
 
 bool hedgehog_backend_set_aarch64_reset_state(HedgehogBackend *uc,
@@ -4912,7 +5817,11 @@ bool hedgehog_backend_restore_arm_execution_state(
         return false;
     }
     hedgehog_exec_hook_clear_instruction_marker_resume(uc->cpu);
-    return ops->restore_arm_execution_state(uc->cpu, state, errp);
+    if (!ops->restore_arm_execution_state(uc->cpu, state, errp)) {
+        return false;
+    }
+    qatomic_set(&hedgehog_backend_group_root(uc)->may_have_exclusive_ram, true);
+    return true;
 }
 
 static bool hedgehog_backend_wait_state_ready(HedgehogBackend *uc,
@@ -4987,7 +5896,11 @@ bool hedgehog_backend_restore_arm_wait_configuration(
         return false;
     }
     hedgehog_exec_hook_clear_instruction_marker_resume(uc->cpu);
-    return ops->restore_arm_wait_configuration(uc->cpu, state, errp);
+    if (!ops->restore_arm_wait_configuration(uc->cpu, state, errp)) {
+        return false;
+    }
+    qatomic_set(&hedgehog_backend_group_root(uc)->may_have_exclusive_ram, true);
+    return true;
 }
 
 bool hedgehog_backend_restore_arm_wait_state(
@@ -5004,7 +5917,11 @@ bool hedgehog_backend_restore_arm_wait_state(
         return false;
     }
     hedgehog_exec_hook_clear_instruction_marker_resume(uc->cpu);
-    return ops->restore_arm_wait_state(uc->cpu, state, errp);
+    if (!ops->restore_arm_wait_state(uc->cpu, state, errp)) {
+        return false;
+    }
+    qatomic_set(&hedgehog_backend_group_root(uc)->may_have_exclusive_ram, true);
+    return true;
 }
 
 CPUState *hedgehog_backend_cpu(HedgehogBackend *uc)
@@ -5015,4 +5932,153 @@ CPUState *hedgehog_backend_cpu(HedgehogBackend *uc)
 AddressSpace *hedgehog_backend_address_space(HedgehogBackend *uc)
 {
     return uc ? uc->active_as : NULL;
+}
+
+/* Complete architecture checkpoints are whole-group stopped operations. */
+static bool hedgehog_backend_aarch32_state_ready(HedgehogBackend *uc,
+                                                 Error **errp)
+{
+    HedgehogBackend *root = hedgehog_backend_group_root(uc);
+    if (!uc || !uc->cpu || uc->board_backed ||
+        !hedgehog_backend_group_stopped(root) ||
+        qatomic_read(&root->active_cpu) ||
+        (hedgehog_clock.owner == root && hedgehog_clock.run_active)) {
+        error_setg(errp, "CPU checkpoint requires a stopped standalone group");
+        return false;
+    }
+    for (unsigned i = 0; i < hedgehog_backend_cpu_count(root); i++) {
+        HedgehogBackend *cpu = hedgehog_backend_cpu_view(root, i);
+        if (cpu->cpu_reset_requested || !cpu_work_list_empty(cpu->cpu)) {
+            error_setg(errp, "CPU checkpoint rejects pending reset or CPU work");
+            return false;
+        }
+    }
+    return true;
+}
+
+bool hedgehog_backend_aarch32_cpu_state(HedgehogBackend *uc, uint8_t *data,
+                                        size_t capacity, size_t *size,
+                                        Error **errp)
+{
+    const HedgehogArchOps *ops = hedgehog_arch_ops();
+    uint8_t topology[32];
+    size_t native_size;
+    BQL_LOCK_GUARD();
+    if (!hedgehog_backend_aarch32_state_ready(uc, errp)) {
+        return false;
+    }
+    if (!size || !ops || !ops->aarch32_cpu_state) {
+        error_setg(errp, "AArch32 CPU checkpoint is unavailable");
+        return false;
+    }
+    if (!hedgehog_backend_memory_topology(uc, topology, errp) ||
+        !ops->aarch32_cpu_state(uc->cpu, NULL, 0, &native_size, errp)) {
+        return false;
+    }
+    *size = sizeof(topology) + native_size;
+    if (!data && !capacity) {
+        return true;
+    }
+    if (!data || capacity < *size) {
+        error_setg(errp, "AArch32 CPU checkpoint output buffer is too small");
+        return false;
+    }
+    if (!ops->aarch32_cpu_state(uc->cpu, data + sizeof(topology),
+                                capacity - sizeof(topology), &native_size,
+                                errp)) {
+        return false;
+    }
+    memcpy(data, topology, sizeof(topology));
+    return true;
+}
+
+bool hedgehog_backend_aarch32_instruction_view(HedgehogBackend *uc,
+    HedgehogAArch32InstructionView *view, Error **errp)
+{
+    const HedgehogArchOps *ops = hedgehog_arch_ops();
+    BQL_LOCK_GUARD();
+    if (!hedgehog_backend_aarch32_state_ready(uc, errp)) {
+        return false;
+    }
+    if (!view || !ops || !ops->aarch32_instruction_view) {
+        error_setg(errp, "AArch32 current instruction observation unavailable");
+        return false;
+    }
+    return ops->aarch32_instruction_view(uc->cpu, view, errp);
+}
+
+bool hedgehog_backend_aarch32_ram_word_view(HedgehogBackend *uc,
+    uint64_t address, HedgehogAArch32RAMWordView *view, Error **errp)
+{
+    const HedgehogArchOps *ops = hedgehog_arch_ops();
+    BQL_LOCK_GUARD();
+    if (!hedgehog_backend_aarch32_state_ready(uc, errp)) {
+        return false;
+    }
+    if (!view || address > UINT32_MAX || (address & 3) ||
+        !ops || !ops->aarch32_ram_word_view) {
+        error_setg(errp, "AArch32 word view requires one aligned virtual word");
+        return false;
+    }
+    return ops->aarch32_ram_word_view(uc->cpu, address, view, errp);
+}
+
+static bool hedgehog_backend_apply_aarch32_cpu_state(
+    HedgehogBackend *uc, const uint8_t *data, size_t size, bool restore,
+    Error **errp)
+{
+    const HedgehogArchOps *ops = hedgehog_arch_ops();
+    uint8_t topology[32];
+    BQL_LOCK_GUARD();
+    if (!hedgehog_backend_aarch32_state_ready(uc, errp)) {
+        return false;
+    }
+    if (!ops || !ops->apply_aarch32_cpu_state || !data ||
+        size < sizeof(topology)) {
+        error_setg(errp, "AArch32 CPU checkpoint input is unavailable");
+        return false;
+    }
+    if (!hedgehog_backend_memory_topology(uc, topology, errp)) {
+        return false;
+    }
+    if (memcmp(data, topology, sizeof(topology))) {
+        error_setg(errp, "AArch32 CPU checkpoint memory topology mismatch");
+        return false;
+    }
+    if (!ops->apply_aarch32_cpu_state(uc, uc->cpu, data + sizeof(topology),
+                                      size - sizeof(topology), restore, errp)) {
+        return false;
+    }
+    if (restore) {
+        /* A historical token may reinstate a monitor after a negative scan. */
+        qatomic_set(&hedgehog_backend_group_root(uc)->may_have_exclusive_ram, true);
+        hedgehog_exec_hook_clear_instruction_marker_resume(uc->cpu);
+    }
+    return true;
+}
+
+bool hedgehog_backend_validate_aarch32_cpu_state(
+    HedgehogBackend *uc, const uint8_t *data, size_t size, Error **errp)
+{
+    return hedgehog_backend_apply_aarch32_cpu_state(uc, data, size, false, errp);
+}
+
+bool hedgehog_backend_restore_aarch32_cpu_state(
+    HedgehogBackend *uc, const uint8_t *data, size_t size, Error **errp)
+{
+    return hedgehog_backend_apply_aarch32_cpu_state(uc, data, size, true, errp);
+}
+
+bool hedgehog_backend_reset_cpu(HedgehogBackend *uc, Error **errp)
+{
+    BQL_LOCK_GUARD();
+    if (!hedgehog_backend_aarch32_state_ready(uc, errp)) {
+        return false;
+    }
+    if (uc->cpu_power_requested) {
+        error_setg(errp, "CPU reset rejects a pending power transition");
+        return false;
+    }
+    hedgehog_backend_reset(uc);
+    return true;
 }

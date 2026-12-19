@@ -176,7 +176,7 @@ static int vfp_gdb_get_sysreg(CPUState *cs, GByteArray *buf, int reg)
     case 0:
         return gdb_get_reg32(buf, env->vfp.xregs[ARM_VFP_FPSID]);
     case 1:
-        return gdb_get_reg32(buf, env->vfp.xregs[ARM_VFP_FPEXC]);
+        return gdb_get_reg32(buf, vfp_get_fpexc(env));
     }
     return 0;
 }

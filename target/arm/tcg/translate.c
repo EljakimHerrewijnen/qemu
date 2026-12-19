@@ -2072,6 +2072,10 @@ static void gen_load_exclusive(DisasContext *s, int rt, int rt2,
 
     store_reg(s, rt, tmp);
     tcg_gen_extu_i32_i64(cpu_exclusive_addr, addr);
+#ifndef CONFIG_USER_ONLY
+    gen_helper_hedgehog_exclusive_ram(tcg_env, cpu_exclusive_addr,
+        tcg_constant_i32(1 << size), tcg_constant_i32(get_mem_index(s)));
+#endif
 }
 
 static void gen_clrex(DisasContext *s)

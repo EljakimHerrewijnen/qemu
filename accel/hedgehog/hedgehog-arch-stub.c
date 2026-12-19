@@ -8,7 +8,9 @@
 
 #include "hedgehog-internal.h"
 
+#ifndef TARGET_ARM
 const HedgehogArchOps *hedgehog_arch_ops(void)
 {
     return NULL;
 }
+#endif

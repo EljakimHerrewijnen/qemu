@@ -13,7 +13,12 @@ import hashlib
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Set, Tuple, Union
 
-from .backend import BackendProtocol, InvalidMemoryDiagnostic, NativeBackend
+from ._hooks import (
+    ExecHookIndex, _address_in_range, _exec_hook_ranges,
+)
+from .backend import (
+    BackendProtocol, InvalidMemoryDiagnostic, NativeBackend, NativeLibrarySelection,
+)
 from .constants import (
     QEMU_MEMTX_ACCESS_ERROR,
     QEMU_MEMTX_DECODE_ERROR,
@@ -145,6 +150,7 @@ class Hedgehog:
     - ``cpu_type`` to override QEMU CPU type selection;
     - ``machine_type`` to choose the QEMU machine type used by the backend;
     - ``cpu_properties`` to set pre-realize CPU properties in machine mode;
+    - ``native_selection`` to reuse a validated native library;
     - ``backend`` to inject a custom backend implementation.
     """
 
@@ -164,10 +170,13 @@ class Hedgehog:
         coverage: Union[bool, str, Iterable[str]] = False,
         deterministic_clock: Optional[Mapping[str, int]] = None,
         cpu_configs: Optional[Iterable[Mapping[str, object]]] = None,
+        native_selection: Optional[NativeLibrarySelection] = None,
     ):
         self.arch = int(arch)
         self.mode = int(mode)
         injected_backend = backend is not None
+        if injected_backend and native_selection is not None:
+            raise HedgehogError(HEDGEHOG_ERR_ARG, 'native_selection excludes backend')
 
         if backend is None:
             selected_cpu = cpu_type or _default_cpu_type(self.arch, self.mode)
@@ -197,6 +206,8 @@ class Hedgehog:
             )
             if cpu_configs is not None:
                 creation_options['cpu_configs'] = cpu_configs
+            if native_selection is not None:
+                creation_options['native_selection'] = native_selection
             backend = NativeBackend.create(selected_cpu, **creation_options)
 
         self._backend = backend
@@ -249,7 +260,8 @@ class Hedgehog:
                 child = type(self)(self.arch, self.mode, backend=backend.cpu(index),
                                    coverage=coverage)
                 child._cpu_parent = self
-                child._regions = self._regions
+                if not child._backend.private_address_space():
+                    child._regions = self._regions
                 handles.append(child)
             self._cpu_handles = tuple(handles)
             for child in handles[1:]:
@@ -277,20 +289,30 @@ class Hedgehog:
             self._backend.close()
             self._closed = True
             return
+        # Tear down every view's aliases before canonical RAM. Keep all
+        # borrowed wrappers and callback bridges alive until the RCU drain.
+        views = []
+        seen = set()
+        for view in self._cpu_handles:
+            if id(view._regions) not in seen:
+                seen.add(id(view._regions))
+                views.append(view)
+        for view in views:
+            for key, region in tuple(view._regions.items()):
+                if region.kind == 'alias':
+                    if not view._backend.unmap(region.base, region.size):
+                        raise HedgehogError(HEDGEHOG_ERR_MAP, 'unable to unmap RAM alias on close')
+                    del view._regions[key]
+        for view in views:
+            regions = tuple(view._regions.values())
+            if regions:
+                unmap_base = min(region.base for region in regions)
+                unmap_end = max(region.base + region.size for region in regions)
+                if not view._backend.unmap(unmap_base, unmap_end - unmap_base):
+                    raise HedgehogError(HEDGEHOG_ERR_MAP, 'unable to unmap memory on close')
+                view._regions.clear()
         for child in self._cpu_handles[1:]:
             child.close()
-
-        # Caller-owned host buffers and Python MMIO callback bridges must stay
-        # alive until QEMU has removed every MemoryRegion and passed an RCU
-        # grace period.  NativeBackend.close() clears those bridges, so unmap
-        # first and only mark the wrapper closed after all teardown succeeds.
-        regions = tuple(self._regions.values())
-        if regions:
-            unmap_base = min(region.base for region in regions)
-            unmap_end = max(region.base + region.size for region in regions)
-            if not self._backend.unmap(unmap_base, unmap_end - unmap_base):
-                raise HedgehogError(HEDGEHOG_ERR_MAP, 'unable to unmap memory on close')
-            self._regions.clear()
         self._backend.close()
         self._closed = True
 
@@ -364,6 +386,77 @@ class Hedgehog:
             perms=int(perms),
             kind='ram',
         )
+
+    def mem_map_alias(self, address: int, size: int, *,
+                      source_cpu: 'Hedgehog', source_address: int) -> None:
+        """Alias one native RAM span from a CPU in the same standalone group."""
+        if (type(address) is not int or type(size) is not int or
+                type(source_address) is not int or address < 0 or size <= 0 or
+                source_address < 0 or address + size > 1 << 64 or
+                source_address + size > 1 << 64 or not isinstance(source_cpu, Hedgehog)):
+            raise HedgehogError(HEDGEHOG_ERR_ARG, 'invalid RAM alias span or source CPU')
+        if not self._backend.map_ram_alias(f'uc-alias-{address:x}', address, size,
+                                           source_cpu._backend, source_address):
+            raise HedgehogError(HEDGEHOG_ERR_MAP, 'unable to map native RAM alias')
+        self._regions[(address, size, 'alias')] = _MappedRegion(
+            address, size, HEDGEHOG_PROT_ALL, 'alias')
+
+    def mem_map_iommu(self, address: int, size: int, *, target_cpu: 'Hedgehog',
+                      identity: str, translate: Callable[[int, int], Any]) -> None:
+        """Bind physical bus translation to a native target view at setup.
+
+        ``translate(physical_address, access)`` returns a tuple of canonical
+        physical page base, page size and permissions (read=1, write=2), or
+        ``None`` to deny. Changed controller state requires view invalidation.
+        """
+        if (type(address) is not int or type(size) is not int or address < 0 or
+                size <= 0 or (address | size) & 4095 or address + size > 1 << 64 or
+                not isinstance(target_cpu, Hedgehog) or not callable(translate) or
+                not isinstance(identity, str) or not identity or '\0' in identity):
+            raise HedgehogError(HEDGEHOG_ERR_ARG, 'invalid IOMMU aperture, identity or callback')
+        if not self._backend.map_iommu(identity, address, size, target_cpu._backend, translate):
+            raise HedgehogError(HEDGEHOG_ERR_MAP, 'unable to map native IOMMU aperture')
+        self._regions[(address, size, 'iommu')] = _MappedRegion(
+            address, size, HEDGEHOG_PROT_ALL, 'iommu')
+
+    def qemu_invalidate_memory_view(self) -> None:
+        """Invalidate setup-bound IOMMU translations at a stopped/owner boundary."""
+        if not self._backend.invalidate_memory_view():
+            raise HedgehogError(HEDGEHOG_ERR_RESOURCE, 'memory view invalidation rejected')
+
+    def qemu_set_coherent_ram(self, enabled: bool = True) -> None:
+        """Select native address-qualified exclusive invalidation before execution."""
+        if type(enabled) is not bool:
+            raise HedgehogError(HEDGEHOG_ERR_ARG, 'enabled must be bool')
+        if not self._backend.set_coherent_ram(enabled):
+            raise HedgehogError(HEDGEHOG_ERR_RESOURCE, 'coherent RAM selection rejected')
+
+    def qemu_notify_ram_write(self, address: int, size: int) -> None:
+        """Notify a completed direct host-buffer write, including a same-value write.
+
+        The caller must hold the group's serialized admission across both the
+        buffer mutation and this notification. mem_write() already notifies.
+        """
+        if (type(address) is not int or type(size) is not int or address < 0 or
+                size <= 0 or address + size > 1 << 64):
+            raise HedgehogError(HEDGEHOG_ERR_ARG, 'invalid RAM write notification span')
+        if not self._backend.notify_ram_write(address, size):
+            raise HedgehogError(HEDGEHOG_ERR_RESOURCE, 'RAM write notification rejected')
+
+    def qemu_memory_topology(self) -> bytes:
+        """Return the exact physical-view/topology digest for snapshot binding."""
+        return self._backend.memory_topology()
+
+    def qemu_ram_access_observer_errors(self) -> Tuple[str, ...]:
+        """Return diagnostic observer failures without changing guest execution."""
+        return self._backend.ram_access_observer_errors()
+
+    def qemu_connect_ram_access_observer(self, observer: Callable[[Mapping[str, int]], None]) -> None:
+        """Observe successful native RAM accesses after completion; setup only."""
+        if not callable(observer):
+            raise HedgehogError(HEDGEHOG_ERR_ARG, 'observer must be callable')
+        if not self._backend.set_ram_access_observer(observer):
+            raise HedgehogError(HEDGEHOG_ERR_RESOURCE, 'RAM observer binding rejected')
 
     def mem_map_mmio(
         self,
@@ -738,6 +831,13 @@ class Hedgehog:
         """
         return self._backend.run(max_instructions)
 
+    def qemu_run_interruptible(self, max_instructions: int = 0) -> Tuple[int, int]:
+        """Run a finite instruction budget without masking architectural IRQs."""
+        if not isinstance(max_instructions, int) or max_instructions < 0:
+            raise HedgehogError(HEDGEHOG_ERR_ARG, 'instruction budget must be nonnegative')
+        self._backend.reset_stop()
+        return self._backend.run_interruptible(max_instructions)
+
     def qemu_current_cpu_index(self) -> Optional[int]:
         """Actual source of this group's guest callback; None outside a run."""
         return self._backend.current_cpu_index()
@@ -1038,6 +1138,66 @@ class Hedgehog:
         """QEMU-specific helper to pump host-backend event sources."""
         return self._backend.poll_events(block)
 
+    def qemu_set_cpu_gpio(self, index: int, asserted: bool) -> None:
+        """Drive one realized CPU's hardware input pin."""
+        if not isinstance(index, int) or index < 0:
+            raise HedgehogError(HEDGEHOG_ERR_ARG, 'invalid CPU GPIO index')
+        drive = getattr(self._backend, 'set_cpu_gpio', None)
+        if drive is None or not drive(index, bool(asserted)):
+            raise HedgehogError(HEDGEHOG_ERR_RESOURCE, 'native CPU GPIO update rejected')
+
+    def qemu_write_gicv3_mmio(self, region: int, offset: int, value: int, size: int) -> None:
+        """Write the realized board GIC, even when guest MMIO shadows its alias."""
+        if region not in (0, 1) or size not in (1, 2, 4, 8) or offset < 0 or not 0 <= value < 1 << (size * 8):
+            raise HedgehogError(HEDGEHOG_ERR_ARG, 'invalid GICv3 MMIO access')
+        write = getattr(self._backend, 'write_gicv3_mmio', None)
+        if write is None or not write(region, offset, value, size):
+            raise HedgehogError(HEDGEHOG_ERR_RESOURCE, 'native GICv3 MMIO write rejected')
+
+    def qemu_set_gicv3_spi(self, intid: int, asserted: bool) -> None:
+        """Drive an external INTID; PPIs address the selected primary CPU."""
+        if not isinstance(intid, int) or not 16 <= intid < 1020:
+            raise HedgehogError(HEDGEHOG_ERR_ARG, 'invalid GICv3 interrupt ID')
+        drive = getattr(self._backend, 'set_gicv3_irq', None)
+        if drive is None or not drive(intid, bool(asserted)):
+            raise HedgehogError(HEDGEHOG_ERR_RESOURCE, 'native GICv3 interrupt update rejected')
+
+    def qemu_set_aarch32_nsacr(self, value: int) -> None:
+        """Supply architectural NSACR handoff state before guest execution.
+
+        No access permission is enabled implicitly. Guest CPACR/FPEXC and
+        instruction privilege checks retain their normal CPU semantics.
+        """
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 0xFFFFFFFF:
+            raise HedgehogError(HEDGEHOG_ERR_ARG, 'NSACR must be an unsigned 32-bit integer')
+        self._backend.set_aarch32_nsacr(value)
+
+    def qemu_aarch32_fp_access_state(self) -> Dict[str, int]:
+        """Read actual NSACR/CPACR/FPEXC values without changing the CPU."""
+        return self._backend.aarch32_fp_access_state()
+
+    def qemu_set_arm_security_state(self, *, secure: bool) -> None:
+        """Select reset-time AArch32 security state, before guest execution."""
+        configure = getattr(self._backend, 'set_arm_security', None)
+        if configure is None or not configure(bool(secure)):
+            raise HedgehogError(HEDGEHOG_ERR_RESOURCE,
+                                'native backend rejected AArch32 security configuration')
+
+    def qemu_set_arm_vector(self, address: int, *, monitor: bool = False) -> None:
+        """Configure AArch32 vector registers before any guest execution."""
+        if not isinstance(address, int) or address < 0 or address > 0xFFFFFFFF or address & 31:
+            raise HedgehogError(HEDGEHOG_ERR_ARG, 'AArch32 vector address must be aligned to 32 bytes')
+        configure = getattr(self._backend, 'set_arm_vector', None)
+        if configure is None or not configure(bool(monitor), address):
+            raise HedgehogError(HEDGEHOG_ERR_RESOURCE,
+                                'native backend rejected AArch32 vector configuration')
+
+    def qemu_set_arm_mvbar(self, address: int) -> None:
+        self.qemu_set_arm_vector(address, monitor=True)
+
+    def qemu_set_arm_vbar(self, address: int) -> None:
+        self.qemu_set_arm_vector(address)
+
     def qemu_set_aarch64_reset_state(
         self,
         *,
@@ -1120,6 +1280,63 @@ class Hedgehog:
     def qemu_arm_diagnostics(self) -> Dict[str, object]:
         """Read ARM CPU diagnostic state from the native QEMU backend."""
         return dict(self._backend.arm_diagnostics())
+
+    def qemu_aarch32_cpu_state(self) -> bytes:
+        """Capture complete native AArch32 CPU state with the group stopped.
+
+        The enclosing checkpoint must pin the actual loaded native library,
+        source/configuration cohort and RAM identity. This opaque token does
+        not replace the shared clock, RAM or host control-queue snapshots.
+        """
+        return self._backend.aarch32_cpu_state()
+
+    def qemu_validate_aarch32_cpu_state(self, state: bytes) -> bool:
+        """Preflight native state without changing the live CPU or its timers."""
+        return self._backend.validate_aarch32_cpu_state(state)
+
+    def qemu_aarch32_cpu_state_view(self, state: bytes) -> Dict[str, object]:
+        """Read validated token GPR/IRQ/wait metadata without restoring it.
+
+        This is a detached token observation, not live CPU state. Exact native
+        library/SDK/configuration admission remains the enclosing owner's job.
+        """
+        return self._backend.aarch32_cpu_state_view(state)
+
+    def qemu_aarch32_cpu_state_diagnostics(self, state: bytes) -> Dict[str, object]:
+        """Read active/banked A32 registers and source-mapped CP15 fault state.
+
+        This is a detached, fully native-validated token view; it never restores
+        or runs a CPU. Active SP/LR/SPSR are separate from inactive-bank shadows.
+        Every CP15 alias identifies its exact storage record/transform. Unknown
+        mappings stay unavailable. The enclosing owner admits source/native/RAM
+        identity and stopped-cohort access, as for the opaque checkpoint itself.
+        """
+        return self._backend.aarch32_cpu_state_diagnostics(state)
+
+    def qemu_aarch32_instruction_view(self) -> Dict[str, object]:
+        """Read only this stopped CPU's current ARM/Thumb instruction.
+
+        Native execute translation and all page-table/final byte accesses must
+        resolve to RAM. No device read, guest exception, TLB fill, access-flag
+        update, clock advance or reservation change is performed.
+        """
+        return self._backend.aarch32_instruction_view()
+
+    def qemu_aarch32_ram_word_view(self, address: int) -> Dict[str, object]:
+        """Inspect one aligned virtual word with native data-read permissions.
+
+        The group must be stopped; RAM-only translation and state conservation
+        follow the same contract as the current instruction view.
+        """
+        return self._backend.aarch32_ram_word_view(address)
+
+    def qemu_restore_aarch32_cpu_state(self, state: bytes) -> bool:
+        """Restore admitted native state after restoring its shared clock."""
+        return self._backend.restore_aarch32_cpu_state(state)
+
+    def qemu_reset_cpu(self) -> None:
+        """Reset this CPU with its group stopped, retaining RAM and clock."""
+        self._backend.reset_cpu()
 
     def qemu_set_dirty_ram_tracking(self, enabled: bool = True) -> None:
         """Configure optional standalone RAM write logging before execution."""
@@ -1245,19 +1462,30 @@ class Hedgehog:
         return h.hexdigest()
 
     def _sync_backend_hooks(self) -> None:
-        has_tb = any(reg.hook_type & HEDGEHOG_HOOK_BLOCK for reg in self._hooks.values())
-        has_insn = any(reg.hook_type & HEDGEHOG_HOOK_CODE for reg in self._hooks.values())
+        self._exec_hook_indexes = {}
+        self._exec_hooks = {
+            family: tuple(reg for reg in self._hooks.values() if reg.hook_type & family)
+            for family in (HEDGEHOG_HOOK_BLOCK, HEDGEHOG_HOOK_CODE)
+        }
         has_invalid_insn = any(
             reg.hook_type & HEDGEHOG_HOOK_INSN_INVALID
             for reg in self._hooks.values()
         )
         has_invalid = any(reg.hook_type & _MEM_INVALID_MASK for reg in self._hooks.values())
 
-        has_tb = has_tb or self._coverage_needs_tb()
-        has_insn = has_insn or self._coverage_needs_insn()
+        has_tb = bool(self._exec_hooks[HEDGEHOG_HOOK_BLOCK]) or self._coverage_needs_tb()
+        has_insn = bool(self._exec_hooks[HEDGEHOG_HOOK_CODE]) or self._coverage_needs_insn()
 
         self._backend.set_tb_hook(self._dispatch_tb if has_tb else None)
         self._backend.set_insn_hook(self._dispatch_insn if has_insn else None)
+        filter_ranges = getattr(self._backend, 'set_exec_hook_ranges', None)
+        if filter_ranges is not None:
+            for instruction, family, coverage in (
+                (False, HEDGEHOG_HOOK_BLOCK, self._coverage_needs_tb()),
+                (True, HEDGEHOG_HOOK_CODE, self._coverage_needs_insn()),
+            ):
+                ranges = ((0, (1 << 64) - 1),) if coverage else _exec_hook_ranges(self._exec_hooks[family])
+                filter_ranges(instruction, ranges)
         self._backend.set_invalid_insn_hook(
             self._dispatch_invalid_insn if has_invalid_insn else None,
         )
@@ -1272,14 +1500,21 @@ class Hedgehog:
         return self._dispatch_exec(HEDGEHOG_HOOK_CODE, pc)
 
     def _dispatch_exec(self, hook_family: int, pc: int) -> bool:
-        self._record_coverage(hook_family, int(pc))
+        if self._coverage_modes:
+            self._record_coverage(hook_family, int(pc))
 
         should_stop = False
 
-        for reg in tuple(self._hooks.values()):
-            if not (reg.hook_type & hook_family):
-                continue
-            if not _address_in_range(pc, reg.begin, reg.end):
+        registrations = self._exec_hooks[hook_family]
+        indexed = len(registrations) > 16
+        if indexed:
+            index = self._exec_hook_indexes.get(hook_family)
+            if index is None:
+                index = ExecHookIndex(registrations)
+                self._exec_hook_indexes[hook_family] = index
+            registrations = index.find(pc)
+        for reg in registrations:
+            if not indexed and not _address_in_range(pc, reg.begin, reg.end):
                 continue
 
             try:
@@ -1507,19 +1742,6 @@ def _mem_hook_value(data: bytes) -> int:
     if not data:
         return 0
     return int.from_bytes(data[:8], byteorder='little', signed=False)
-
-
-def _address_in_range(address: int, begin: int, end: int) -> bool:
-    if begin == 1 and end == 0:
-        return True
-
-    if end == 0:
-        return address >= begin
-
-    if begin <= end:
-        return begin <= address <= end
-
-    return address >= begin or address <= end
 
 
 def _memtx_error(result: int, is_write: bool, is_fetch: bool) -> HedgehogError:
